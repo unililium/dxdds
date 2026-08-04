@@ -1,0 +1,359 @@
+//! §2 Defender client: OAuth client credentials with cached token, 401
+//! forced-refresh-once, safe OData pagination (pageSize, never $top on vuln
+//! exports), DTO tolerance for unknown fields.
+
+use chrono::{DateTime, Utc};
+use reqwest::Client;
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+use url::Url;
+
+use tracing::{debug, info};
+
+use crate::domain::{self, Occurrence};
+use crate::error::{Result, SyncError};
+use crate::http;
+
+// Sensitive host evidence is absent from these structs. diskPaths and
+// registryPaths are deserialised for the DefectDojo description, never logged.
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct Machine {
+    pub id: String,
+    #[serde(default)]
+    pub computer_dns_name: Option<String>,
+    #[serde(default)]
+    pub os_platform: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    #[serde(default)]
+    pub os_architecture: Option<String>,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub health_status: Option<String>,
+    #[serde(default)]
+    pub onboarding_status: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+impl Machine {
+    pub fn hostname(&self) -> Option<&str> {
+        self.computer_dns_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    pub fn eligible(&self) -> bool {
+        domain::machine_eligible(self.health_status.as_deref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct VulnRow {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub os_platform: Option<String>,
+    #[serde(default)]
+    pub software_vendor: Option<String>,
+    #[serde(default)]
+    pub software_name: Option<String>,
+    #[serde(default)]
+    pub software_version: Option<String>,
+    #[serde(default)]
+    pub cve_id: Option<String>,
+    #[serde(default)]
+    pub vulnerability_severity_level: Option<String>,
+    #[serde(default)]
+    pub recommended_security_update: Option<String>,
+    #[serde(default)]
+    pub disk_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub registry_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub last_seen_timestamp: Option<String>,
+    #[serde(default)]
+    pub first_seen_timestamp: Option<String>,
+    #[serde(default)]
+    pub exploitability_level: Option<String>,
+    #[serde(default)]
+    pub is_exploit_available: Option<bool>,
+    #[serde(default)]
+    pub cvss_score: Option<f64>,
+    #[serde(default)]
+    pub rbac_group_id: Option<Value>,
+    #[serde(default)]
+    pub rbac_group_name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub event_timestamp: Option<String>,
+}
+
+impl VulnRow {
+    /// Occurrence identity. `None` when deviceId is missing/empty (phase aborts).
+    pub fn occurrence(&self) -> Option<Occurrence> {
+        let machine_id = self
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(Occurrence {
+            machine_id: machine_id.to_string(),
+            vendor: self.software_vendor.clone(),
+            name: self.software_name.clone(),
+            version: self.software_version.clone(),
+            cve: self.cve_id.clone(),
+        })
+    }
+    pub fn rbac_group(&self) -> Option<String> {
+        let id = self.rbac_group_id.as_ref().and_then(|v| {
+            v.as_str().map(str::to_string).or_else(|| {
+                if v.is_null() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            })
+        });
+        match (&self.rbac_group_name, id) {
+            (Some(n), Some(i)) => Some(format!("{n} ({i})")),
+            (Some(n), None) => Some(n.clone()),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
+        }
+    }
+}
+
+struct CachedToken {
+    value: SecretString,
+    expires_at: Instant,
+}
+
+pub struct DefenderClient {
+    http: Client,
+    api: Url,
+    token_url: String,
+    client_id: String,
+    secret: SecretString,
+    scope: String,
+    cache: Mutex<Option<CachedToken>>,
+    max_attempts: u32,
+    max_pages: u32,
+    machine_page_size: u32,
+    vuln_page_size: u32,
+}
+
+impl DefenderClient {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        http: Client,
+        api: Url,
+        tenant_id: &str,
+        client_id: String,
+        secret: SecretString,
+        scope: String,
+        max_attempts: u32,
+        max_pages: u32,
+        machine_page_size: u32,
+        vuln_page_size: u32,
+    ) -> Self {
+        DefenderClient {
+            http,
+            api,
+            token_url: format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"),
+            client_id,
+            secret,
+            scope,
+            cache: Mutex::new(None),
+            max_attempts,
+            max_pages,
+            machine_page_size,
+            vuln_page_size,
+        }
+    }
+
+    fn api_str(&self) -> String {
+        self.api.as_str().trim_end_matches('/').to_string()
+    }
+
+    /// §2.1: cached until expires_in - 60s; mutex prevents refresh stampede.
+    async fn token(&self) -> Result<String> {
+        let mut guard = self.cache.lock().await;
+        if let Some(c) = guard.as_ref() {
+            if Instant::now() < c.expires_at {
+                return Ok(c.value.expose_secret().to_string());
+            }
+        }
+        let resp = http::send_with_retry("defender-auth", self.max_attempts, || {
+            self.http.post(&self.token_url).form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", self.secret.expose_secret()),
+                ("scope", self.scope.as_str()),
+            ])
+        })
+        .await?;
+        if !resp.status().is_success() {
+            // Do not include the body: it can echo request details.
+            return Err(SyncError::Auth(format!(
+                "Defender token request failed: HTTP {} (check tenant/client/scope and admin consent)",
+                resp.status().as_u16()
+            )));
+        }
+        let v: Value = resp.json().await.map_err(SyncError::Http)?;
+        let token = v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SyncError::Auth("token response missing access_token".into()))?;
+        let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+        let ttl = expires_in.saturating_sub(60).max(30);
+        *guard = Some(CachedToken {
+            value: SecretString::new(token.to_string()),
+            expires_at: Instant::now() + Duration::from_secs(ttl),
+        });
+        Ok(token.to_string())
+    }
+
+    async fn get_json(&self, url: &str) -> Result<Value> {
+        let mut retried = false;
+        loop {
+            let token = self.token().await?;
+            let resp = http::send_with_retry("defender", self.max_attempts, || {
+                self.http.get(url).bearer_auth(&token)
+            })
+            .await?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                if retried {
+                    return Err(SyncError::Auth(
+                        "repeated 401 from Defender after token refresh — check application permissions and admin consent".into(),
+                    ));
+                }
+                retried = true;
+                *self.cache.lock().await = None;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(SyncError::Defender(format!(
+                    "GET failed: HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            return http::json_body(resp, "defender").await;
+        }
+    }
+
+    async fn fetch_pages(&self, first_url: String) -> Result<Vec<Value>> {
+        let mut seen = HashSet::new();
+        seen.insert(first_url.clone());
+        let mut url = first_url;
+        let mut out = Vec::new();
+        let mut page = 0u32;
+        loop {
+            page += 1;
+            if page > self.max_pages {
+                return Err(SyncError::Abort(
+                    "Defender pagination page cap reached; export incomplete".into(),
+                ));
+            }
+            let v = self.get_json(&url).await?;
+            let before = out.len();
+            if let Some(items) = v.get("value").and_then(Value::as_array) {
+                out.extend(items.iter().cloned());
+            }
+            debug!(
+                system = "defender",
+                page,
+                rows_this_page = out.len() - before,
+                total_rows = out.len(),
+                "fetched page"
+            );
+            match v.get("@odata.nextLink").and_then(Value::as_str) {
+                Some(next) => {
+                    url = http::validate_next_link(next, &self.api, &mut seen)?
+                        .as_str()
+                        .to_string();
+                }
+                None => return Ok(out),
+            }
+        }
+    }
+
+    pub async fn check_access(&self) -> Result<()> {
+        self.get_json(&format!("{}/api/machines?$top=1", self.api_str()))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn fetch_machines(&self) -> Result<Vec<Machine>> {
+        let rows = self
+            .fetch_pages(format!(
+                "{}/api/machines?$top={}",
+                self.api_str(),
+                self.machine_page_size
+            ))
+            .await?;
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                serde_json::from_value(v)
+                    .map_err(|e| SyncError::Defender(format!("machine row {i}: {e}")))
+            })
+            .collect()
+    }
+
+    pub async fn fetch_baseline(&self) -> Result<Vec<VulnRow>> {
+        let rows = self
+            .fetch_pages(format!(
+                "{}/api/machines/SoftwareVulnerabilitiesByMachine?pageSize={}",
+                self.api_str(),
+                self.vuln_page_size
+            ))
+            .await?;
+        parse_vuln_rows(rows)
+    }
+
+    pub async fn fetch_delta(&self, since: DateTime<Utc>) -> Result<Vec<VulnRow>> {
+        let rows = self
+            .fetch_pages(format!(
+                "{}/api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={}&pageSize={}",
+                self.api_str(),
+                domain::rfc3339_utc(since),
+                self.vuln_page_size
+            ))
+            .await?;
+
+        info!(
+            total_rows = rows.len(),
+            top_5_rows = ?rows.iter().take(5).collect::<Vec<_>>(),
+            "Vulnerability delta rows collected"
+        );
+
+        parse_vuln_rows(rows)
+    }
+}
+
+fn parse_vuln_rows(rows: Vec<Value>) -> Result<Vec<VulnRow>> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            serde_json::from_value(v)
+                .map_err(|e| SyncError::Defender(format!("vulnerability row {i}: {e}")))
+        })
+        .collect()
+}

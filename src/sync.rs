@@ -1,0 +1,1089 @@
+//! Run orchestration: assets/baseline/delta phases, machine provisioning,
+//! occurrence → Finding reconciliation, deterministic summaries.
+
+use chrono::{DateTime, Duration, Utc};
+use reqwest::Client;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::HashSet;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::defectdojo::{self, value_id, FindingPayload, RemoteFinding};
+use crate::defender::{DefenderClient, Machine, VulnRow};
+use crate::domain::{self, Action, Event, FindingState, Occurrence, ResolvedEvent, Status};
+use crate::error::{safe_code, Result, SyncError};
+use crate::state::{MachineMapping, State, Watermark};
+
+pub struct App {
+    pub cfg: Config,
+    pub state: State,
+    pub defender: DefenderClient,
+    pub dojo: defectdojo::DojoClient,
+    product_type_id: i64,
+    test_type_id: i64,
+    environment_id: i64,
+}
+
+#[derive(Default)]
+struct AssetsSummary {
+    seen: usize,
+    eligible: usize,
+    synced: usize,
+    renamed: u64,
+    deactivated: u64,
+    reactivated: u64,
+}
+#[derive(Default)]
+struct BaselineSummary {
+    processed: usize,
+    created: u64,
+    refreshed: u64,
+    reopened: u64,
+    skipped: u64,
+}
+#[derive(Default)]
+struct DeltaSummary {
+    processed: usize,
+    created: u64,
+    refreshed: u64,
+    reopened: u64,
+    mitigated: u64,
+    fixed_absent: u64,
+    deduplicated: u64,
+    rbac_moves: u64,
+    skipped: u64,
+}
+
+/// Outcome of resolving a vulnerability row's device reference.
+enum MachineResolution {
+    Mapped(MachineMapping),
+    /// Row deliberately not processed (counted + logged, never swallowed).
+    Skip(&'static str),
+}
+
+/// Pure device-id resolution decision. Unknown and inactive devices skip the
+/// row so one offboarded machine's lingering data cannot block the import.
+fn decide_resolution(mapped: Option<MachineMapping>, in_inventory: bool) -> MachineResolution {
+    match (mapped, in_inventory) {
+        (Some(mm), _) => MachineResolution::Mapped(mm),
+        (None, true) => MachineResolution::Skip("device not in active set"),
+        (None, false) => MachineResolution::Skip("unresolved device reference"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOutcome {
+    Dedup,
+    Created,
+    Refreshed,
+    Reopened,
+    Mitigated,
+    FixedAbsent,
+}
+
+/// Build the shared HTTP client with the configured TLS roots (§3.1, §2.3).
+pub fn build_http_client(cfg: &Config) -> Result<Client> {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(cfg.http_connect_timeout)
+        .timeout(cfg.http_request_timeout)
+        .user_agent(concat!("defender-dojo-sync/", env!("CARGO_PKG_VERSION")));
+    if let Some(p) = &cfg.dd_ca_bundle_path {
+        let pem = std::fs::read(p)
+            .map_err(|e| SyncError::Config(format!("DD_CA_BUNDLE_PATH unreadable: {e}")))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| SyncError::Config(format!("DD_CA_BUNDLE_PATH invalid PEM: {e}")))?;
+        for c in certs {
+            b = b.add_root_certificate(c);
+        }
+    }
+    // reqwest strips Authorization/Cookie headers across-origin on redirects by default.
+    b.build().map_err(SyncError::Http)
+}
+
+impl App {
+    /// §9.4 startup checks: Defender token + machines access, DD auth, reference
+    /// entity resolution/creation. Failure is a startup failure (exit 2).
+    pub async fn start(cfg: Config, state: State, http: Client) -> Result<App> {
+        let defender = DefenderClient::new(
+            http.clone(),
+            cfg.defender_api_url.clone(),
+            &cfg.defender_tenant_id,
+            cfg.defender_client_id.clone(),
+            cfg.defender_client_secret.clone(),
+            cfg.defender_scope.clone(),
+            cfg.http_max_attempts,
+            cfg.max_pages,
+            cfg.machine_page_size,
+            cfg.vuln_page_size,
+        );
+        defender.check_access().await?;
+
+        let dojo = defectdojo::DojoClient::new(
+            http,
+            cfg.dd_url.clone(),
+            cfg.dd_api_token.clone(),
+            cfg.http_max_attempts,
+            cfg.max_pages,
+        );
+        dojo.check_auth().await?;
+
+        // Reference entities don't reliably honour the server-side `name` filter
+        // (DRF ignores unknown filter params), so match the name client-side.
+        let pt_name = cfg.product_type_name.clone();
+        let product_type_id = dojo
+            .lookup_or_create(
+                "product type",
+                "product_types/",
+                &[("name", pt_name.clone())],
+                &json!({ "name": pt_name.clone() }),
+                move |v| {
+                    v.get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| s == pt_name)
+                        .unwrap_or(false)
+                },
+            )
+            .await?;
+        let tt_name = cfg.test_type_name.clone();
+        let test_type_id = dojo
+            .lookup_or_create(
+                "test type",
+                "test_types/",
+                &[("name", tt_name.clone())],
+                &json!({ "name": tt_name.clone() }),
+                move |v| {
+                    v.get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| s == tt_name)
+                        .unwrap_or(false)
+                },
+            )
+            .await?;
+        let env_name = cfg.environment_name.clone();
+        let environment_id = dojo
+            .lookup_or_create(
+                "environment",
+                "development_environments/",
+                &[("name", env_name.clone())],
+                &json!({ "name": env_name.clone() }),
+                move |v| {
+                    v.get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| s == env_name)
+                        .unwrap_or(false)
+                },
+            )
+            .await?;
+
+        Ok(App {
+            cfg,
+            state,
+            defender,
+            dojo,
+            product_type_id,
+            test_type_id,
+            environment_id,
+        })
+    }
+
+    pub async fn run_once(&self, mode: &str) -> Result<()> {
+        let run_id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        self.state.run_insert(&run_id, mode, now)?;
+        info!(run_id = %run_id, %mode, "run started");
+        let result = self.phases(&run_id, now).await;
+        match &result {
+            Ok(()) => {
+                let _ = self.state.run_finish(&run_id, "success", None, None, None);
+            }
+            Err(e) => {
+                let _ = self
+                    .state
+                    .run_finish(&run_id, "failed", None, None, Some(safe_code(e)));
+            }
+        }
+        result
+    }
+
+    async fn phases(&self, _run_id: &str, now: DateTime<Utc>) -> Result<()> {
+        let cursor = self.state.get_cursor()?;
+        let bootstrap = cursor.is_none() && self.cfg.run_baseline;
+        let bootstrap_started_at = if bootstrap { Some(Utc::now()) } else { None };
+
+        let inventory = match self.assets_phase(_run_id).await {
+            Ok((s, inventory)) => {
+                info!(
+                    "run summary: phase=assets seen={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true",
+                    s.seen, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated
+                );
+                inventory
+            }
+            Err(e) => {
+                error!(
+                    "run summary: phase=assets outcome=failed error_code={}",
+                    safe_code(&e)
+                );
+                return Err(e);
+            }
+        };
+
+        if let Some(ts) = bootstrap_started_at {
+            match self.baseline_phase(now, &inventory).await {
+                Ok(s) => {
+                    info!(
+                        "run summary: phase=baseline processed={} created={} refreshed={} reopened={} skipped={} failed=0",
+                        s.processed, s.created, s.refreshed, s.reopened, s.skipped
+                    );
+                    if s.skipped > 0 {
+                        warn!(skipped = s.skipped, "baseline skipped rows for devices outside the active set or unresolvable (hashed ids at debug level)");
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        "run summary: phase=baseline outcome=failed error_code={}",
+                        safe_code(&e)
+                    );
+                    return Err(e);
+                }
+            }
+            // §1.4: bootstrap cursor = bootstrap_started_at - overlap, persisted before delta.
+            let initial = ts - Duration::seconds(self.cfg.cursor_overlap_seconds);
+            self.state.persist_initial_cursor(initial, Utc::now())?;
+            self.delta_guarded(now, initial, &inventory).await
+        } else if let Some(c) = cursor {
+            self.delta_guarded(now, c, &inventory).await
+        } else {
+            // No cursor, baseline disabled: delta starts at now - lookback (§1.4).
+            let initial = now - Duration::hours(self.cfg.max_lookback_hours as i64);
+            self.delta_guarded(now, initial, &inventory).await
+        }
+    }
+
+    async fn delta_guarded(
+        &self,
+        now: DateTime<Utc>,
+        before: DateTime<Utc>,
+        inventory: &HashSet<String>,
+    ) -> Result<()> {
+        match self.delta_phase(now, before, inventory).await {
+            Ok((s, after)) => {
+                let after_str = after
+                    .map(domain::rfc3339_utc)
+                    .unwrap_or_else(|| domain::rfc3339_utc(before));
+                info!(
+                    "run summary: phase=delta processed={} created={} refreshed={} reopened={} mitigated={} fixed_absent={} deduplicated={} rbac_moves={} skipped={} failed=0 cursor_before={} cursor_after={}",
+                    s.processed, s.created, s.refreshed, s.reopened, s.mitigated, s.fixed_absent, s.deduplicated, s.rbac_moves, s.skipped,
+                    domain::rfc3339_utc(before), after_str
+                );
+                if s.skipped > 0 {
+                    warn!(skipped = s.skipped, "delta skipped rows for devices outside the active set or unresolvable (hashed ids at debug level)");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Failed phase: cursor unchanged (oracle 17, 56).
+                error!(
+                    "run summary: phase=delta outcome=failed cursor_before={} cursor_after={} error_code={}",
+                    domain::rfc3339_utc(before), domain::rfc3339_utc(before), safe_code(&e)
+                );
+                Err(e)
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- assets
+
+    async fn assets_phase(&self, run_id: &str) -> Result<(AssetsSummary, HashSet<String>)> {
+        let machines = self.defender.fetch_machines().await?;
+        let mut s = AssetsSummary {
+            seen: machines.len(),
+            ..Default::default()
+        };
+        // Every device id present in this run's inventory (eligible or not),
+        // lowercased. Baseline/Delta use it to distinguish inactive devices
+        // from unknown device ids.
+        let inventory: HashSet<String> = machines.iter().map(|m| m.id.to_lowercase()).collect();
+        for m in &machines {
+            if !m.eligible() {
+                debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), health = ?m.health_status, "machine skipped (not eligible)");
+                continue;
+            }
+            s.eligible += 1;
+            self.sync_machine(m, run_id).await?;
+            s.synced += 1;
+            debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), synced = s.synced, "machine synced");
+        }
+        // §7.4 deactivation sweep only after a fully successful inventory fetch +
+        // page termination. Unreachable here if any machine/remote op failed.
+        for mm in self.state.machines_to_deactivate(run_id)? {
+            self.dojo
+                .patch(
+                    &format!("products/{}/", mm.product_id),
+                    &json!({ "active": false }),
+                )
+                .await?;
+            self.state
+                .machine_set_deactivated(&mm.machine_id, Some(Utc::now()))?;
+            s.deactivated += 1;
+        }
+        Ok((s, inventory))
+    }
+
+    /// §3.6 product resolution. Identity is the machine-id ownership marker in
+    /// the description, never the name alone. DefectDojo enforces a *globally*
+    /// unique product name, so when the bare hostname is already taken by a
+    /// product that is not ours, we disambiguate with the machine hash instead
+    /// of adopting the unrelated product (oracle 33) or failing the unique
+    /// constraint. Product identity stays the machine->id mapping (§7.1).
+    async fn ensure_product(&self, m: &Machine, display: &str, desc: &str) -> Result<i64> {
+        let pt = self.product_type_id;
+        let marker = domain::ownership_marker(&m.id);
+        let all = self
+            .dojo
+            .list_all(
+                "products/",
+                &[("name", display.to_string()), ("prod_type", pt.to_string())],
+            )
+            .await?;
+        // Client-side partition (the server-side name/prod_type filters are not
+        // guaranteed across releases): only same-name products in our prod_type.
+        let mut owned: Vec<&Value> = Vec::new();
+        let mut name_taken_by_other = false;
+        for v in &all {
+            if v.get("prod_type").and_then(Value::as_i64) != Some(pt) {
+                continue;
+            }
+            if v.get("name").and_then(Value::as_str) != Some(display) {
+                continue;
+            }
+            let d = v.get("description").and_then(Value::as_str).unwrap_or("");
+            if d.contains(&marker) {
+                owned.push(v);
+            } else {
+                name_taken_by_other = true;
+            }
+        }
+        if owned.len() > 1 {
+            return Err(SyncError::Abort(format!(
+                "ambiguous product: {} products claim machine {}",
+                owned.len(),
+                m.id
+            )));
+        }
+        if let Some(v) = owned.first() {
+            return value_id(v, "product");
+        }
+        // No owned product. If the bare name is held by a non-owned product, the
+        // global unique constraint would reject a second create, so disambiguate.
+        let product_name = if name_taken_by_other {
+            let hash = domain::machine_hash12(&m.id);
+            format!("{display} #{hash}")
+        } else {
+            display.to_string()
+        };
+        let body = json!({ "name": product_name.clone(), "description": desc, "prod_type": pt });
+        let params = vec![
+            ("name", product_name.clone()),
+            ("prod_type", pt.to_string()),
+        ];
+        self.dojo
+            .lookup_or_create("product", "products/", &params, &body, move |v: &Value| {
+                v.get("description")
+                    .and_then(Value::as_str)
+                    .map(|d| d.contains(&marker))
+                    .unwrap_or(false)
+            })
+            .await
+    }
+
+    async fn sync_machine(&self, m: &Machine, snapshot: &str) -> Result<()> {
+        let orig = m.hostname().map(str::to_string);
+        let sanitised = domain::sanitize_hostname(orig.as_deref().unwrap_or(""), &m.id);
+        let display = domain::display_name(orig.as_deref(), &m.id);
+        let desc = domain::product_description(
+            &self.cfg.product_description,
+            &domain::MachineDesc {
+                machine_id: &m.id,
+                original_hostname: orig.as_deref(),
+                os_platform: m.os_platform.as_deref(),
+                os_version: m.os_version.as_deref(),
+                os_architecture: m.os_architecture.as_deref(),
+                last_seen: m.last_seen.as_deref(),
+                health_status: m.health_status.as_deref(),
+                onboarding_status: m.onboarding_status.as_deref(),
+            },
+        );
+
+        match self.state.machine_get(&m.id)? {
+            Some(mut mm) => {
+                // §7.6 reactivation of a returning device.
+                if mm.deactivated_at.is_some() {
+                    self.dojo
+                        .patch(
+                            &format!("products/{}/", mm.product_id),
+                            &json!({ "active": true }),
+                        )
+                        .await?;
+                    self.state.machine_set_deactivated(&m.id, None)?;
+                    mm.deactivated_at = None;
+                }
+                // §7.5 rename.
+                if mm.original_hostname.as_deref() != orig.as_deref() {
+                    self.dojo
+                        .patch(
+                            &format!("products/{}/", mm.product_id),
+                            &json!({ "name": display, "description": desc }),
+                        )
+                        .await?;
+                    if let Some(eid) = mm.endpoint_id {
+                        self.dojo.patch_endpoint_host(eid, &sanitised).await?;
+                    }
+                } else if mm.os_platform != m.os_platform || mm.os_version != m.os_version {
+                    // §7.7 metadata refresh only when source metadata differs.
+                    self.dojo
+                        .patch(
+                            &format!("products/{}/", mm.product_id),
+                            &json!({ "description": desc }),
+                        )
+                        .await?;
+                }
+                mm.original_hostname = orig;
+                mm.sanitised_hostname = sanitised;
+                mm.os_platform = m.os_platform.clone();
+                mm.os_version = m.os_version.clone();
+                mm.snapshot = Some(snapshot.to_string());
+                mm.deactivated_at = None;
+                self.state.machine_upsert(&mm)?;
+            }
+            None => {
+                // §3.6 new machine: ownership-marker filter prevents adoption of
+                // an unrelated Product that merely shares the display name.
+                let product_id = self.ensure_product(m, &display, &desc).await?;
+
+                let today = Utc::now().date_naive();
+                let far = today + Duration::days(3650);
+                let engagement_id = self
+                    .dojo
+                    .lookup_or_create(
+                        "engagement",
+                        "engagements/",
+                        &[
+                            ("name", self.cfg.engagement_name.clone()),
+                            ("product", product_id.to_string()),
+                        ],
+                        &json!({
+                            "name": self.cfg.engagement_name.clone(),
+                            "product": product_id,
+                            "target_start": today.to_string(),
+                            "target_end": far.to_string(),
+                            "status": "In Progress",
+                        }),
+                        |_| true,
+                    )
+                    .await?;
+
+                let now_str = domain::rfc3339_utc(Utc::now());
+                let far_str = domain::rfc3339_utc(Utc::now() + Duration::days(3650));
+                let test_id = self
+                    .dojo
+                    .lookup_or_create(
+                        "test",
+                        "tests/",
+                        &[
+                            ("engagement", engagement_id.to_string()),
+                            ("title", self.cfg.test_name.clone()),
+                        ],
+                        &json!({
+                            "title": self.cfg.test_name.clone(),
+                            "test_type": self.test_type_id,
+                            "engagement": engagement_id,
+                            "environment": self.environment_id,
+                            "target_start": now_str,
+                            "target_end": far_str,
+                        }),
+                        |_| true,
+                    )
+                    .await?;
+
+                let endpoint_id = self.dojo.create_endpoint(&sanitised, product_id).await?;
+
+                self.state.machine_upsert(&MachineMapping {
+                    machine_id: m.id.clone(),
+                    product_id,
+                    engagement_id,
+                    test_id,
+                    endpoint_id,
+                    original_hostname: orig,
+                    sanitised_hostname: sanitised,
+                    os_platform: m.os_platform.clone(),
+                    os_version: m.os_version.clone(),
+                    snapshot: Some(snapshot.to_string()),
+                    deactivated_at: None,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    // --------------------------------------------------------- baseline
+
+    async fn baseline_phase(
+        &self,
+        now: DateTime<Utc>,
+        inventory: &HashSet<String>,
+    ) -> Result<BaselineSummary> {
+        let rows = self.defender.fetch_baseline().await?;
+        let mut s = BaselineSummary::default();
+        for row in &rows {
+            let occ = row
+                .occurrence()
+                .ok_or_else(|| SyncError::Abort("baseline row missing deviceId".into()))?;
+            let machine = match self.resolve_machine(&occ.machine_id, inventory)? {
+                MachineResolution::Mapped(mm) => mm,
+                MachineResolution::Skip(reason) => {
+                    s.skipped += 1;
+                    debug!(phase = "baseline", device = %domain::source_hash12(&occ.machine_id), reason, "row skipped");
+                    continue;
+                }
+            };
+            let payload = self.build_payload(row, &occ, &machine, now, None);
+            let remote = self.resolve_remote_finding(&machine, &occ).await?;
+            let action = domain::decide(Status::New, remote_state(&remote));
+            match action {
+                Action::Create => {
+                    let id = self
+                        .dojo
+                        .create_finding(
+                            machine.test_id,
+                            &payload.key,
+                            &defectdojo::create_body(&payload),
+                        )
+                        .await?;
+                    self.state.finding_upsert(&payload.key, &occ, Some(id))?;
+                    s.created += 1;
+                }
+                Action::Refresh => {
+                    let r = remote.expect("finding present for non-create action");
+                    self.dojo
+                        .patch(
+                            &format!("findings/{}/", r.id),
+                            &defectdojo::refresh_body(&payload, false),
+                        )
+                        .await?;
+                    s.refreshed += 1;
+                }
+                Action::Reopen => {
+                    let r = remote.expect("finding present for non-create action");
+                    self.dojo
+                        .patch(
+                            &format!("findings/{}/", r.id),
+                            &defectdojo::refresh_body(&payload, true),
+                        )
+                        .await?;
+                    s.reopened += 1;
+                }
+                Action::RefreshExceptioned => {
+                    let r = remote.expect("finding present for non-create action");
+                    self.dojo
+                        .patch(
+                            &format!("findings/{}/", r.id),
+                            &defectdojo::exceptioned_refresh_body(&payload),
+                        )
+                        .await?;
+                    // §5.3: exception flags must stay untouched. Baseline does not reopen.
+                    s.refreshed += 1;
+                }
+                _ => {
+                    return Err(SyncError::Abort(
+                        "baseline produced unexpected action".into(),
+                    ))
+                }
+            }
+            s.processed += 1;
+            debug!(
+                phase = "baseline",
+                occurrence = %payload.key,
+                action = ?action,
+                processed = s.processed,
+                "baseline row applied"
+            );
+        }
+        Ok(s)
+    }
+
+    // ------------------------------------------------------------ delta
+
+    async fn delta_phase(
+        &self,
+        now: DateTime<Utc>,
+        before: DateTime<Utc>,
+        inventory: &HashSet<String>,
+    ) -> Result<(DeltaSummary, Option<DateTime<Utc>>)> {
+        let (since, clamped) = domain::requested_since(before, now, self.cfg.max_lookback_hours);
+        if clamped {
+            warn!(
+                cursor = %domain::rfc3339_utc(before),
+                requested = %domain::rfc3339_utc(since),
+                "delta cursor older than configured lookback; clamped"
+            );
+        }
+        let rows = self.defender.fetch_delta(since).await?;
+
+        let mut events = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            events.push(validate_event(row, i)?);
+        }
+        let resolved = domain::resolve_events(events);
+
+        let mut s = DeltaSummary::default();
+        let mut watermarks: Vec<Watermark> = Vec::new();
+        let mut max_ts: Option<DateTime<Utc>> = None;
+        for rev in &resolved {
+            let row = &rows[rev.event_index];
+            let occ = row.occurrence().expect("event validated");
+            max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
+            let machine = match self.resolve_machine(&occ.machine_id, inventory)? {
+                MachineResolution::Mapped(mm) => mm,
+                MachineResolution::Skip(reason) => {
+                    s.skipped += 1;
+                    debug!(phase = "delta", device = %domain::source_hash12(&occ.machine_id), reason, "event skipped");
+                    continue;
+                }
+            };
+            let outcome = self.apply_event(row, &occ, &machine, rev, now).await?;
+            if outcome != EventOutcome::Dedup {
+                watermarks.push(Watermark {
+                    key: occ.key(),
+                    machine_id: occ.machine_id.clone(),
+                    vendor: occ.vendor.clone(),
+                    name: occ.name.clone(),
+                    version: occ.version.clone(),
+                    cve: occ.cve.clone(),
+                    tuple: rev.tuple.clone(),
+                });
+            }
+            match outcome {
+                EventOutcome::Dedup => s.deduplicated += 1,
+                EventOutcome::Created => s.created += 1,
+                EventOutcome::Refreshed => s.refreshed += 1,
+                EventOutcome::Reopened => s.reopened += 1,
+                EventOutcome::Mitigated => s.mitigated += 1,
+                EventOutcome::FixedAbsent => s.fixed_absent += 1,
+            }
+            if rev.rbac_move {
+                s.rbac_moves += 1;
+            }
+            s.processed += 1;
+            debug!(
+                phase = "delta",
+                occurrence = %occ.key(),
+                status = rev.status.as_str(),
+                event_id_hash = %domain::source_hash12(&rev.tuple.1),
+                outcome = ?outcome,
+                rbac_move = rev.rbac_move,
+                processed = s.processed,
+                "delta event applied"
+            );
+        }
+
+        let after =
+            max_ts.map(|mx| domain::next_cursor(before, mx, self.cfg.cursor_overlap_seconds));
+        self.state.commit_delta(after, now, &watermarks)?;
+        Ok((s, after))
+    }
+
+    async fn apply_event(
+        &self,
+        row: &VulnRow,
+        occ: &Occurrence,
+        machine: &MachineMapping,
+        rev: &ResolvedEvent,
+        now: DateTime<Utc>,
+    ) -> Result<EventOutcome> {
+        if let Some(stored) = self.state.finding_get(&occ.key())? {
+            if let Some(w) = &stored.last_event {
+                if domain::is_stale(&rev.tuple, w) {
+                    return Ok(EventOutcome::Dedup);
+                }
+            }
+        }
+
+        let payload = self.build_payload(row, occ, machine, now, Some(rev.tuple.0));
+        let remote = self.resolve_remote_finding(machine, occ).await?;
+        let state = remote_state(&remote);
+
+        match domain::decide(rev.status, state) {
+            Action::Create => {
+                let id = self
+                    .dojo
+                    .create_finding(
+                        machine.test_id,
+                        &payload.key,
+                        &defectdojo::create_body(&payload),
+                    )
+                    .await?;
+                self.state.finding_upsert(&payload.key, occ, Some(id))?;
+                Ok(EventOutcome::Created)
+            }
+            Action::Refresh => {
+                let r = remote.unwrap();
+                self.dojo
+                    .patch(
+                        &format!("findings/{}/", r.id),
+                        &defectdojo::refresh_body(&payload, false),
+                    )
+                    .await?;
+                Ok(EventOutcome::Refreshed)
+            }
+            Action::Reopen => {
+                let r = remote.unwrap();
+                self.dojo
+                    .patch(
+                        &format!("findings/{}/", r.id),
+                        &defectdojo::refresh_body(&payload, true),
+                    )
+                    .await?;
+                Ok(EventOutcome::Reopened)
+            }
+            Action::RefreshExceptioned => {
+                let r = remote.unwrap();
+                self.dojo
+                    .patch(
+                        &format!("findings/{}/", r.id),
+                        &defectdojo::exceptioned_refresh_body(&payload),
+                    )
+                    .await?;
+                Ok(EventOutcome::Refreshed)
+            }
+            Action::Mitigate => {
+                let r = remote.unwrap();
+                self.dojo
+                    .patch(
+                        &format!("findings/{}/", r.id),
+                        &defectdojo::mitigate_body(payload.mitigation.clone()),
+                    )
+                    .await?;
+                Ok(EventOutcome::Mitigated)
+            }
+            Action::FixedAbsent => Ok(EventOutcome::FixedAbsent),
+        }
+    }
+
+    // -------------------------------------------------------- resolution
+
+    /// §7.1: deviceId is the sole machine identity; hostname is display metadata.
+    fn resolve_machine(
+        &self,
+        device_id: &str,
+        inventory: &HashSet<String>,
+    ) -> Result<MachineResolution> {
+        Ok(decide_resolution(
+            self.state.machine_get(device_id)?,
+            inventory.contains(&device_id.to_lowercase()),
+        ))
+    }
+
+    /// §5.6 resolve remote Finding: stored id (404 → repair) then scoped natural
+    /// key. Persists any adoption/repair eagerly. Returns None when absent.
+    async fn resolve_remote_finding(
+        &self,
+        machine: &MachineMapping,
+        occ: &Occurrence,
+    ) -> Result<Option<RemoteFinding>> {
+        let key = occ.key();
+        let stored = self.state.finding_get(&key)?;
+        if let Some(fid) = stored.as_ref().and_then(|m| m.finding_id) {
+            match self.dojo.get_finding(fid).await {
+                Ok(f) => return Ok(Some(f)),
+                Err(SyncError::NotFound(_)) => {
+                    self.state.finding_delete(&key)?; // §5.6 step 1
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let found = self.dojo.find_findings(machine.test_id, &key).await?;
+        match found.len() {
+            0 => Ok(None),
+            1 => {
+                let f = found.into_iter().next().unwrap();
+                self.state.finding_upsert(&key, occ, Some(f.id))?;
+                Ok(Some(f))
+            }
+            _ => Err(SyncError::Abort(format!(
+                "ambiguous finding lookup for test {}",
+                machine.test_id
+            ))),
+        }
+    }
+
+    // --------------------------------------------------------- payloads
+
+    fn build_payload(
+        &self,
+        row: &VulnRow,
+        occ: &Occurrence,
+        machine: &MachineMapping,
+        now: DateTime<Utc>,
+        event_ts: Option<DateTime<Utc>>,
+    ) -> FindingPayload {
+        let severity = domain::normalise_severity(row.vulnerability_severity_level.as_deref());
+        let (verified, unknown_exploit) = domain::exploit_verified(
+            row.is_exploit_available,
+            row.exploitability_level.as_deref(),
+        );
+        if unknown_exploit {
+            warn!("unknown exploitabilityLevel value observed (counter incremented; raw value not logged)");
+        }
+        let first_seen = row
+            .first_seen_timestamp
+            .as_deref()
+            .and_then(domain::parse_source_ts);
+        let last_seen = row
+            .last_seen_timestamp
+            .as_deref()
+            .and_then(domain::parse_source_ts);
+        let date = first_seen.or(event_ts).unwrap_or(now).date_naive();
+        let device = row
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| machine.sanitised_hostname.clone());
+
+        FindingPayload {
+            key: occ.key(),
+            title: domain::finding_title(
+                row.cve_id.as_deref(),
+                row.software_name.as_deref(),
+                row.software_version.as_deref(),
+                &device,
+            ),
+            severity,
+            numerical: domain::numerical_severity(severity),
+            date: date.to_string(),
+            description: build_description(row, occ, &device, first_seen, last_seen),
+            mitigation: domain::mitigation_text(
+                row.recommended_security_update.as_deref(),
+                row.software_name.as_deref(),
+            ),
+            component_name: occ.name.clone(),
+            component_version: occ.version.clone(),
+            cve: occ.cve.clone(),
+            verified,
+            test_id: machine.test_id,
+            endpoint_id: machine.endpoint_id,
+            test_type_id: self.test_type_id,
+        }
+    }
+}
+
+fn validate_event(row: &VulnRow, index: usize) -> Result<Event> {
+    let occ = row
+        .occurrence()
+        .ok_or_else(|| SyncError::Abort(format!("delta row {index}: missing deviceId")))?;
+    let id = row
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| SyncError::Abort(format!("delta row {index}: missing event id")))?
+        .to_string();
+    let ts = row
+        .event_timestamp
+        .as_deref()
+        .and_then(domain::parse_source_ts)
+        .ok_or_else(|| {
+            SyncError::Abort(format!("delta row {index}: missing/invalid eventTimestamp"))
+        })?;
+    let status = row
+        .status
+        .as_deref()
+        .and_then(domain::Status::parse)
+        .ok_or_else(|| {
+            SyncError::Abort(format!("delta row {index}: missing/unknown delta status"))
+        })?;
+    Ok(Event {
+        key: occ.key(),
+        ts,
+        id,
+        status,
+        index,
+    })
+}
+
+fn remote_state(remote: &Option<RemoteFinding>) -> FindingState {
+    match remote {
+        None => FindingState::Absent,
+        Some(r) if r.exceptioned => FindingState::Exceptioned,
+        Some(r) => FindingState::Ordinary {
+            active: r.active,
+            mitigated: r.mitigated,
+        },
+    }
+}
+
+fn cve_link_text(cve: Option<&str>) -> String {
+    fn is_standard_cve(cve: &str) -> bool {
+        let mut parts = cve.split('-');
+        matches!(parts.next(), Some("CVE"))
+            && parts
+                .next()
+                .is_some_and(|year| year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()))
+            && parts.next().is_some_and(|number| {
+                number.len() >= 4 && number.chars().all(|c| c.is_ascii_digit())
+            })
+            && parts.next().is_none()
+    }
+
+    match cve.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cve) if is_standard_cve(cve) => {
+            format!("[{cve}](https://db.gcve.eu/vuln/{cve})")
+        }
+        Some(cve) => cve.to_string(),
+        None => "NO-CVE".into(),
+    }
+}
+
+fn build_description(
+    row: &VulnRow,
+    occ: &Occurrence,
+    device: &str,
+    first_seen: Option<DateTime<Utc>>,
+    last_seen: Option<DateTime<Utc>>,
+) -> String {
+    let mut s = String::new();
+    let mut line = |label: &str, value: Option<String>| {
+        if let Some(v) = value {
+            let v = v.trim();
+            if !v.is_empty() {
+                s.push_str(label);
+                s.push_str(": ");
+                s.push_str(v);
+                s.push('\n');
+            }
+        }
+    };
+    let path_text = |paths: Option<&Vec<String>>| {
+        let values = paths
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .collect::<Vec<_>>();
+        (!values.is_empty()).then(|| values.join(", "))
+    };
+    line("Source", Some("Microsoft Defender XDR".into()));
+    line("OccurrenceKey", Some(occ.key()));
+    line("Device", Some(format!("{device} ({})", occ.machine_id)));
+    line(
+        "Software",
+        Some(format!(
+            "{} {} {}",
+            occ.vendor.clone().unwrap_or("UNKNOWN-VENDOR".into()),
+            occ.name.clone().unwrap_or("UNKNOWN-SOFTWARE".into()),
+            occ.version.clone().unwrap_or("UNKNOWN-VERSION".into())
+        )),
+    );
+    line("CVE", Some(cve_link_text(occ.cve.as_deref())));
+    line("Disk Paths", path_text(row.disk_paths.as_ref()));
+    line("Registry Paths", path_text(row.registry_paths.as_ref()));
+    line(
+        "Severity",
+        Some(row.vulnerability_severity_level.clone().unwrap_or_default()),
+    );
+    line(
+        "CVSS",
+        row.cvss_score
+            .and_then(|v| v.partial_cmp(&0.0).map(|_| format!("{v}"))),
+    );
+    line("Exploitability", row.exploitability_level.clone());
+    line(
+        "Exploit Available",
+        row.is_exploit_available.map(|b| b.to_string()),
+    );
+    line("First Seen", first_seen.map(domain::rfc3339_utc));
+    line("Last Seen", last_seen.map(domain::rfc3339_utc));
+    line("RBAC Group", row.rbac_group());
+    s.push_str("--dxdds <3\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mm(id: &str) -> MachineMapping {
+        MachineMapping {
+            machine_id: id.into(),
+            product_id: 1,
+            engagement_id: 1,
+            test_id: 1,
+            endpoint_id: None,
+            original_hostname: None,
+            sanitised_hostname: "h".into(),
+            os_platform: None,
+            os_version: None,
+            snapshot: None,
+            deactivated_at: None,
+        }
+    }
+
+    #[test]
+    fn description_includes_raw_evidence_and_links_cve() {
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "machine-1",
+            "softwareVendor": "LiteLLM",
+            "softwareName": "litellm",
+            "softwareVersion": "1.0.0",
+            "cveId": "CVE-2026-59820",
+            "diskPaths": ["C:\\Program Files\\litellm\\app.py", "D:\\cache"],
+            "registryPaths": ["HKLM\\Software\\LiteLLM"]
+        }))
+        .unwrap();
+        let occurrence = row.occurrence().unwrap();
+        let description = build_description(&row, &occurrence, "host-1", None, None);
+
+        assert!(
+            description.contains("CVE: [CVE-2026-59820](https://db.gcve.eu/vuln/CVE-2026-59820)\n")
+        );
+        assert!(description.contains("Disk Paths: C:\\Program Files\\litellm\\app.py, D:\\cache\n"));
+        assert!(description.contains("Registry Paths: HKLM\\Software\\LiteLLM\n"));
+    }
+
+    #[test]
+    fn description_omits_absent_evidence_and_links() {
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "machine-1"
+        }))
+        .unwrap();
+        let occurrence = row.occurrence().unwrap();
+        let description = build_description(&row, &occurrence, "host-1", None, None);
+
+        assert!(description.contains("CVE: NO-CVE\n"));
+        assert!(!description.contains("Disk Paths:"));
+        assert!(!description.contains("Registry Paths:"));
+        assert!(!description.contains("https://db.gcve.eu/vuln/"));
+    }
+
+    #[test]
+    fn device_resolution_policy() {
+        // Direct mapping always wins.
+        assert!(matches!(
+            decide_resolution(Some(mm("a")), true),
+            MachineResolution::Mapped(_)
+        ));
+        // Known to inventory but not in the active set -> skip (oracle 26), not abort.
+        assert!(matches!(
+            decide_resolution(None, true),
+            MachineResolution::Skip("device not in active set")
+        ));
+        // Unknown device ids skip; hostname never enters identity resolution.
+        assert!(matches!(
+            decide_resolution(None, false),
+            MachineResolution::Skip("unresolved device reference")
+        ));
+    }
+}
