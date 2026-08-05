@@ -366,13 +366,26 @@ pub fn recommended_update_text(r: Option<&str>) -> Option<String> {
 }
 
 /// §4.2 mitigation: recommended update/KB when present, else vendor guidance.
-pub fn mitigation_text(recommended: Option<&str>, software: Option<&str>) -> Option<String> {
-    recommended_update_text(recommended).or_else(|| {
+/// Appends the recommended-update URL as a markdown link when available.
+pub fn mitigation_text(
+    recommended: Option<&str>,
+    url: Option<&str>,
+    software: Option<&str>,
+) -> Option<String> {
+    let mut text = recommended_update_text(recommended).or_else(|| {
         software
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|n| format!("Apply the vendor's security guidance for {n}."))
-    })
+    });
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        let link = format!("[Recommended security update]({u})");
+        text = Some(match text {
+            Some(t) => format!("{t}\n{link}"),
+            None => link,
+        });
+    }
+    text
 }
 
 pub fn finding_title(
@@ -408,7 +421,9 @@ pub fn desc_line(s: &mut String, label: &str, value: Option<&str>) {
 }
 
 pub fn ownership_marker(machine_id: &str) -> String {
-    format!("MachineId: {machine_id}")
+    format!(
+        "MachineId: [{machine_id}](https://security.microsoft.com/machines/v2/{machine_id}/overview)"
+    )
 }
 
 pub struct MachineDesc<'a> {
@@ -417,9 +432,13 @@ pub struct MachineDesc<'a> {
     pub os_platform: Option<&'a str>,
     pub os_version: Option<&'a str>,
     pub os_architecture: Option<&'a str>,
+    /// Source field `version` (OS version on this tenant; agent version on some).
+    pub version: Option<&'a str>,
+    pub os_build: Option<&'a str>,
     pub last_seen: Option<&'a str>,
     pub health_status: Option<&'a str>,
     pub onboarding_status: Option<&'a str>,
+    pub managed_by: Option<&'a str>,
 }
 
 /// §4.5 product description. Never includes evidence paths or secrets.
@@ -431,11 +450,14 @@ pub fn product_description(base: &str, m: &MachineDesc) -> String {
     s.push('\n');
     desc_line(&mut s, "Original Hostname", m.original_hostname);
     desc_line(&mut s, "OS Platform", m.os_platform);
+    desc_line(&mut s, "Version", m.version);
+    desc_line(&mut s, "OS Build", m.os_build);
     desc_line(&mut s, "OS Version", m.os_version);
     desc_line(&mut s, "OS Architecture", m.os_architecture);
     desc_line(&mut s, "Last Seen", m.last_seen);
     desc_line(&mut s, "Health Status", m.health_status);
     desc_line(&mut s, "Onboarding Status", m.onboarding_status);
+    desc_line(&mut s, "Managed By", m.managed_by);
     s.push_str("*--dxdds <3*\n");
     s
 }
@@ -780,5 +802,61 @@ mod tests {
         assert_eq!(display_name(None, "m1"), display_name(Some("  "), "m1"));
         assert!(display_name(None, "m1").starts_with("device-"));
         assert_eq!(display_name(Some("host.example"), "m1"), "host.example");
+    }
+
+    #[test]
+    fn product_description_carries_new_fields_and_machine_link() {
+        let m = MachineDesc {
+            machine_id: "m-123",
+            original_hostname: Some("host.example"),
+            os_platform: Some("Windows11"),
+            os_version: Some("10.0.19045"),
+            os_architecture: Some("x64"),
+            version: Some("10.0.19045.5555"),
+            os_build: Some("19045.5555"),
+            last_seen: Some("2026-07-10T00:00:00Z"),
+            health_status: Some("Active"),
+            onboarding_status: Some("Onboarded"),
+            managed_by: Some("microsoftDefenderATP"),
+        };
+        let d = product_description("base", &m);
+        assert!(d.contains(
+            "MachineId: [m-123](https://security.microsoft.com/machines/v2/m-123/overview)\n"
+        ));
+        assert!(d.contains("OS Platform: Windows11\n"));
+        assert!(d.contains("Version: 10.0.19045.5555\n"));
+        assert!(d.contains("OS Build: 19045.5555\n"));
+        assert!(d.contains("OS Version: 10.0.19045\n"));
+        assert!(d.contains("Health Status: Active\n"));
+        assert!(d.contains("Onboarding Status: Onboarded\n"));
+        assert!(d.contains("Managed By: microsoftDefenderATP\n"));
+    }
+
+    #[test]
+    fn ownership_marker_still_contains_raw_machine_id() {
+        // ensure_product/lookup_or_create match on the marker substring; the raw
+        // id must survive inside the markdown link.
+        let marker = ownership_marker("m-123");
+        assert!(marker.contains("m-123"));
+        assert!(marker.starts_with("MachineId: ["));
+    }
+
+    #[test]
+    fn mitigation_text_appends_update_url_link() {
+        assert_eq!(
+            mitigation_text(Some("KB500000"), Some("https://support.microsoft.com/kb/500000"), Some("openssl")).unwrap(),
+            "KB500000\n[Recommended security update](https://support.microsoft.com/kb/500000)"
+        );
+        // URL with vendor-guidance fallback; URL alone when no software either.
+        assert_eq!(
+            mitigation_text(None, Some("https://example/u"), Some("curl")).unwrap(),
+            "Apply the vendor's security guidance for curl.\n[Recommended security update](https://example/u)"
+        );
+        assert_eq!(
+            mitigation_text(None, Some("https://example/u"), None).unwrap(),
+            "[Recommended security update](https://example/u)"
+        );
+        assert_eq!(mitigation_text(Some("KB1"), None, None).unwrap(), "KB1");
+        assert!(mitigation_text(None, None, Some("  ")).is_none());
     }
 }

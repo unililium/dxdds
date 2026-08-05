@@ -170,10 +170,15 @@ The vulnerability export endpoints MUST use `pageSize`; they MUST NOT use `$top`
 For the initial request:
 
 ```text
-/api/machines?$top={machine_page_size}
+/api/machines?$top={machine_page_size}&$filter=isExcluded eq false
 /api/machines/SoftwareVulnerabilitiesByMachine?pageSize={vulnerability_page_size}
 /api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={cursor}&pageSize={vulnerability_page_size}
 ```
+
+Machines are fetched with `$filter=isExcluded eq false` (OData); clients MUST additionally skip
+any machine whose `isExcluded` is true even if a tenant ignores the filter. Excluded machines are
+not part of the inventory: their existing Products are deactivated by the §7.4 sweep and
+re-created on reappearance.
 
 For subsequent pages, follow `@odata.nextLink` without reconstructing its query or re-appending `pageSize`, `$top`, `sinceTime`, or skip-token parameters.
 
@@ -450,12 +455,14 @@ The hash form avoids length, delimiter, and unsafe-character issues. Changing th
 | `severity` | Critical/High/Medium/Low; Informational, null, or unknown → Info |
 | `numerical_severity` | S0–S4 mapping from §3.7 |
 | `date` | `firstSeenTimestamp` date when valid; otherwise event date; otherwise run date |
-| `description` | Source system, device name/ID, vendor, software/version, CVE, severity, CVSS, exploitability, first/last seen, RBAC group if available |
-| `mitigation` | Recommended update/KB when available; otherwise vendor-guidance text |
+| `description` | Source system, device as a Defender XDR machine-page markdown link, vendor, software/version, CVE, severity, CVSS, exploitability, first/last seen, disk/registry paths, RBAC group, end-of-support status/date and CVE mitigation status when available |
+| `mitigation` | Recommended update/KB when available; otherwise vendor-guidance text; `recommendedSecurityUpdateUrl` appended as a markdown link when present |
 | `unique_id_from_tool` | Canonical hashed occurrence identity from §4.1 |
 | `found_by` | Resolved Test Type/tool identifier(s), schema-compatible representation |
-| `static_finding` | `true` |
+| `static_finding` | `false` (SAST tick is never set on imported findings) |
 | `dynamic_finding` | `false` |
+| `known_exploited` | `true` when exploit verification (§4.3) succeeds (e.g. `ExploitIsVerified`), else `false` |
+| `file_path` | `diskPaths` + `registryPaths` joined when either is present; omitted otherwise |
 | `component_name` | `softwareName` |
 | `component_version` | `softwareVersion` |
 | `vulnerability_ids` | CVE object list when present; empty/omitted otherwise |
@@ -486,11 +493,12 @@ Null values SHOULD be omitted. Descriptions SHOULD be deterministic so unchanged
 
 Product description SHOULD include:
 
-- Defender machine ID;
+- Defender machine ID as a markdown link to the Defender XDR machine page
+  (`https://security.microsoft.com/machines/v2/{machineId}/overview`);
 - original hostname;
-- OS platform/version/architecture;
+- OS platform, `version`, OS build, OS version and architecture;
 - last seen time;
-- onboarding and health status where present;
+- onboarding, health and managed-by status where present;
 - synchroniser ownership marker.
 
 It MUST NOT include host evidence paths or secrets.
@@ -719,6 +727,9 @@ The Defender machine property is `healthStatus`, not `healthState`.
 - missing/null `healthStatus` → eligible;
 - case-insensitive `Active` → eligible;
 - any explicit non-Active value, including `Inactive` or `ImpairedCommunication` → not part of the active set.
+
+Machines with `isExcluded=true` are never imported, regardless of `healthStatus`; the §7.4 sweep
+may deactivate their existing Products.
 
 The raw status SHOULD still be retained as product metadata for mapped devices.
 
@@ -960,7 +971,7 @@ Examples:
 
 ```text
 run summary: phase=delta processed=42 created=5 refreshed=10 reopened=2 mitigated=3 fixed_absent=1 deduplicated=21 invalid=0 failed=0 cursor_before=... cursor_after=...
-run summary: phase=assets seen=805 eligible=800 synced=800 renamed=2 deactivated=1 reactivated=0 failed=0 snapshot_complete=true
+run summary: phase=assets seen=805 excluded=12 eligible=800 synced=800 renamed=2 deactivated=1 reactivated=0 failed=0 snapshot_complete=true
 run summary: phase=baseline processed=12000 created=9000 refreshed=3000 failed=0
 ```
 
@@ -1111,6 +1122,7 @@ The implementation is complete only when all tests below are demonstrably satisf
 64. Tokens, secrets, raw vulnerability rows, paths, and authorisation headers never appear in logs.
 65. Unicode truncation/sanitisation never panics and always returns valid UTF-8.
 66. Metric labels contain no high-cardinality device/vulnerability identifiers.
+67. `isExcluded=true` machines are never imported; the sweep may deactivate their Products.
 
 ---
 

@@ -71,6 +71,8 @@ pub struct FindingPayload {
     pub component_version: Option<String>,
     pub cve: Option<String>,
     pub verified: bool,
+    pub known_exploited: bool,
+    pub file_path: Option<String>,
     pub test_id: i64,
     pub endpoint_id: Option<i64>,
     pub test_type_id: i64,
@@ -91,6 +93,9 @@ fn descriptive(p: &FindingPayload, with_mitigation: bool) -> Map<String, Value> 
     if let Some(cve) = &p.cve {
         m.insert("vulnerability_ids".into(), json!([{"vulnerability_id": cve}]));
     }
+    if let Some(fp) = &p.file_path {
+        m.insert("file_path".into(), json!(fp));
+    }
     if let Some(eid) = p.endpoint_id {
         m.insert("endpoints".into(), json!([eid]));
     }
@@ -107,12 +112,13 @@ pub fn create_body(p: &FindingPayload) -> Value {
     m.insert("date".into(), json!(p.date));
     m.insert("unique_id_from_tool".into(), json!(p.key));
     m.insert("found_by".into(), json!([p.test_type_id]));
-    m.insert("static_finding".into(), json!(true));
+    m.insert("static_finding".into(), json!(false));
     m.insert("dynamic_finding".into(), json!(false));
     m.insert("test".into(), json!(p.test_id));
     m.insert("active".into(), json!(true));
     m.insert("is_mitigated".into(), json!(false));
     m.insert("verified".into(), json!(p.verified));
+    m.insert("known_exploited".into(), json!(p.known_exploited));
     Value::Object(m)
 }
 
@@ -120,6 +126,7 @@ pub fn create_body(p: &FindingPayload) -> Value {
 pub fn refresh_body(p: &FindingPayload, reopen: bool) -> Value {
     let mut m = descriptive(p, true);
     m.insert("verified".into(), json!(p.verified));
+    m.insert("known_exploited".into(), json!(p.known_exploited));
     if reopen {
         m.insert("active".into(), json!(true));
         m.insert("is_mitigated".into(), json!(false));
@@ -476,10 +483,35 @@ mod tests {
             component_version: None,
             cve: None,
             verified: false,
+            known_exploited: false,
+            file_path: None,
             test_id: 7,
             endpoint_id: None,
             test_type_id: 3,
         }
+    }
+
+    #[test]
+    fn create_body_is_dynamic_and_carries_exploit_metadata() {
+        let mut p = payload("k");
+        p.verified = true;
+        p.known_exploited = true;
+        p.file_path = Some("C:\\app\\main.py, D:\\cache".into());
+        let b = create_body(&p);
+        // §4.2: SAST tick removed; findings are dynamic-style imports.
+        assert_eq!(b["static_finding"], false);
+        assert_eq!(b["dynamic_finding"], false);
+        assert_eq!(b["known_exploited"], true);
+        assert_eq!(b["file_path"], "C:\\app\\main.py, D:\\cache");
+    }
+
+    #[test]
+    fn refresh_body_carries_exploit_metadata_but_omits_static_flag() {
+        let mut p = payload("k");
+        p.known_exploited = true;
+        let b = refresh_body(&p, false);
+        assert_eq!(b["known_exploited"], true);
+        assert!(b.get("static_finding").is_none(), "static_finding is set at creation only");
     }
 
     #[test]

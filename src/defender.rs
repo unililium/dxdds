@@ -35,11 +35,17 @@ pub struct Machine {
     #[serde(default)]
     pub os_architecture: Option<String>,
     #[serde(default)]
+    pub os_build: Option<String>,
+    #[serde(default)]
     pub last_seen: Option<String>,
     #[serde(default)]
     pub health_status: Option<String>,
     #[serde(default)]
     pub onboarding_status: Option<String>,
+    #[serde(default)]
+    pub managed_by: Option<String>,
+    #[serde(default)]
+    pub is_excluded: Option<bool>,
     #[serde(default)]
     pub version: Option<String>,
 }
@@ -53,6 +59,10 @@ impl Machine {
     }
     pub fn eligible(&self) -> bool {
         domain::machine_eligible(self.health_status.as_deref())
+    }
+    /// §7: excluded machines are never imported as assets, even when healthy.
+    pub fn excluded(&self) -> bool {
+        self.is_excluded == Some(true)
     }
 }
 
@@ -81,6 +91,8 @@ pub struct VulnRow {
     #[serde(default)]
     pub recommended_security_update: Option<String>,
     #[serde(default)]
+    pub recommended_security_update_url: Option<String>,
+    #[serde(default)]
     pub disk_paths: Option<Vec<String>>,
     #[serde(default)]
     pub registry_paths: Option<Vec<String>>,
@@ -94,6 +106,12 @@ pub struct VulnRow {
     pub is_exploit_available: Option<bool>,
     #[serde(default)]
     pub cvss_score: Option<f64>,
+    #[serde(default)]
+    pub end_of_support_status: Option<String>,
+    #[serde(default)]
+    pub end_of_support_date: Option<String>,
+    #[serde(default)]
+    pub cve_mitigation_status: Option<String>,
     #[serde(default)]
     pub rbac_group_id: Option<Value>,
     #[serde(default)]
@@ -303,7 +321,7 @@ impl DefenderClient {
     pub async fn fetch_machines(&self) -> Result<Vec<Machine>> {
         let rows = self
             .fetch_pages(format!(
-                "{}/api/machines?$top={}",
+                "{}/api/machines?$top={}&$filter=isExcluded%20eq%20false",
                 self.api_str(),
                 self.machine_page_size
             ))
@@ -356,4 +374,34 @@ fn parse_vuln_rows(rows: Vec<Value>) -> Result<Vec<VulnRow>> {
                 .map_err(|e| SyncError::Defender(format!("vulnerability row {i}: {e}")))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_parses_exclusion_and_metadata_fields() {
+        let m: Machine = serde_json::from_value(serde_json::json!({
+            "id": "m-1",
+            "computerDnsName": "host.example",
+            "osPlatform": "Windows11",
+            "osVersion": "10.0.19045",
+            "osBuild": "19045.5555",
+            "healthStatus": "Active",
+            "onboardingStatus": "Onboarded",
+            "managedBy": "microsoftDefenderATP",
+            "isExcluded": true,
+            "version": "10.0.19045.5555"
+        }))
+        .unwrap();
+        assert!(m.excluded());
+        assert_eq!(m.managed_by.as_deref(), Some("microsoftDefenderATP"));
+        assert_eq!(m.os_build.as_deref(), Some("19045.5555"));
+        assert_eq!(m.version.as_deref(), Some("10.0.19045.5555"));
+        // Absent fields default to None/false.
+        let m2: Machine = serde_json::from_value(serde_json::json!({"id": "m-2"})).unwrap();
+        assert!(!m2.excluded());
+        assert!(m2.managed_by.is_none());
+    }
 }

@@ -29,6 +29,7 @@ pub struct App {
 #[derive(Default)]
 struct AssetsSummary {
     seen: usize,
+    excluded: usize,
     eligible: usize,
     synced: usize,
     renamed: u64,
@@ -216,8 +217,8 @@ impl App {
         let inventory = match self.assets_phase(_run_id).await {
             Ok((s, inventory)) => {
                 info!(
-                    "run summary: phase=assets seen={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true",
-                    s.seen, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated
+                    "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true",
+                    s.seen, s.excluded, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated
                 );
                 inventory
             }
@@ -304,9 +305,19 @@ impl App {
         };
         // Every device id present in this run's inventory (eligible or not),
         // lowercased. Baseline/Delta use it to distinguish inactive devices
-        // from unknown device ids.
-        let inventory: HashSet<String> = machines.iter().map(|m| m.id.to_lowercase()).collect();
+        // from unknown device ids. Excluded machines are excluded from the
+        // inventory too: their delta rows resolve as "not in active set".
+        let inventory: HashSet<String> = machines
+            .iter()
+            .filter(|m| !m.excluded())
+            .map(|m| m.id.to_lowercase())
+            .collect();
         for m in &machines {
+            if m.excluded() {
+                s.excluded += 1;
+                debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), "machine skipped (excluded)");
+                continue;
+            }
             if !m.eligible() {
                 debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), health = ?m.health_status, "machine skipped (not eligible)");
                 continue;
@@ -411,9 +422,12 @@ impl App {
                 os_platform: m.os_platform.as_deref(),
                 os_version: m.os_version.as_deref(),
                 os_architecture: m.os_architecture.as_deref(),
+                version: m.version.as_deref(),
+                os_build: m.os_build.as_deref(),
                 last_seen: m.last_seen.as_deref(),
                 health_status: m.health_status.as_deref(),
                 onboarding_status: m.onboarding_status.as_deref(),
+                managed_by: m.managed_by.as_deref(),
             },
         );
 
@@ -921,12 +935,15 @@ impl App {
             description: build_description(row, occ, &device, first_seen, last_seen),
             mitigation: domain::mitigation_text(
                 row.recommended_security_update.as_deref(),
+                row.recommended_security_update_url.as_deref(),
                 row.software_name.as_deref(),
             ),
             component_name: occ.name.clone(),
             component_version: occ.version.clone(),
             cve: occ.cve.clone(),
             verified,
+            known_exploited: verified,
+            file_path: file_path_value(row),
             test_id: machine.test_id,
             endpoint_id: machine.endpoint_id,
             test_type_id: self.test_type_id,
@@ -1083,7 +1100,13 @@ fn build_description(
     };
     line("Source", Some("Microsoft Defender XDR".into()));
     line("OccurrenceKey", Some(occ.key()));
-    line("Device", Some(format!("{device} ({})", occ.machine_id)));
+    line(
+        "Device",
+        Some(format!(
+            "[{device}](https://security.microsoft.com/machines/v2/{}/overview)",
+            occ.machine_id
+        )),
+    );
     line(
         "Software",
         Some(format!(
@@ -1113,8 +1136,25 @@ fn build_description(
     line("First Seen", first_seen.map(domain::rfc3339_utc));
     line("Last Seen", last_seen.map(domain::rfc3339_utc));
     line("RBAC Group", row.rbac_group());
+    line("End of Support Status", row.end_of_support_status.clone());
+    line("End of Support Date", row.end_of_support_date.clone());
+    line("CVE Mitigation Status", row.cve_mitigation_status.clone());
     s.push_str("*--dxdds <3*\n");
     s
+}
+
+/// §4.2 "File path": disk + registry evidence joined; omitted when both absent.
+fn file_path_value(row: &VulnRow) -> Option<String> {
+    let values = row
+        .disk_paths
+        .iter()
+        .chain(row.registry_paths.iter())
+        .flatten()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 #[cfg(test)]
@@ -1146,7 +1186,10 @@ mod tests {
             "softwareVersion": "1.0.0",
             "cveId": "CVE-2026-59820",
             "diskPaths": ["C:\\Program Files\\litellm\\app.py", "D:\\cache"],
-            "registryPaths": ["HKLM\\Software\\LiteLLM"]
+            "registryPaths": ["HKLM\\Software\\LiteLLM"],
+            "endOfSupportStatus": "EOL",
+            "endOfSupportDate": "2027-06-30T00:00:00Z",
+            "cveMitigationStatus": "Mitigated"
         }))
         .unwrap();
         let occurrence = row.occurrence().unwrap();
@@ -1157,6 +1200,26 @@ mod tests {
         );
         assert!(description.contains("Disk Paths: C:\\Program Files\\litellm\\app.py, D:\\cache\n"));
         assert!(description.contains("Registry Paths: HKLM\\Software\\LiteLLM\n"));
+        // §4.2: device is a markdown link to the Defender XDR machine page.
+        assert!(description.contains(
+            "Device: [host-1](https://security.microsoft.com/machines/v2/machine-1/overview)\n"
+        ));
+        assert!(description.contains("End of Support Status: EOL\n"));
+        assert!(description.contains("End of Support Date: 2027-06-30T00:00:00Z\n"));
+        assert!(description.contains("CVE Mitigation Status: Mitigated\n"));
+    }
+
+    #[test]
+    fn file_path_value_joins_disk_and_registry_evidence() {
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "machine-1",
+            "diskPaths": ["C:\\a", "D:\\b"],
+            "registryPaths": ["HKLM\\S\\v"]
+        }))
+        .unwrap();
+        assert_eq!(file_path_value(&row).unwrap(), "C:\\a, D:\\b, HKLM\\S\\v");
+        let none: VulnRow = serde_json::from_value(serde_json::json!({"deviceId": "machine-1"})).unwrap();
+        assert!(file_path_value(&none).is_none());
     }
 
     #[test]
