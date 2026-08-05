@@ -32,6 +32,8 @@ pub struct RemoteFinding {
     pub active: bool,
     pub mitigated: bool,
     pub exceptioned: bool,
+    /// unique_id_from_tool, when the API provides it (natural-key matching).
+    pub key: Option<String>,
 }
 
 /// §3.5 scoped natural key for a Finding: (test, unique_id_from_tool).
@@ -45,11 +47,13 @@ impl RemoteFinding {
     fn from_value(v: &Value) -> Result<RemoteFinding> {
         let id = v.get("id").and_then(Value::as_i64).ok_or_else(|| SyncError::Protocol("finding object missing id".into()))?;
         let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let key = v.get("unique_id_from_tool").and_then(Value::as_str).map(str::to_string);
         Ok(RemoteFinding {
             id,
             active: v.get("active").and_then(Value::as_bool).unwrap_or(true),
             mitigated: b("is_mitigated"),
             exceptioned: b("false_p") || b("out_of_scope") || b("risk_accepted"),
+            key,
         })
     }
 }
@@ -369,6 +373,16 @@ impl DojoClient {
         // occurrence after the first would adopt that test's first Finding.
         rows.iter()
             .filter(|v| finding_matches(v, test_id, key))
+            .map(RemoteFinding::from_value)
+            .collect()
+    }
+
+    /// All Findings for one Test. Re-scoped client-side on the test id because
+    /// server-side filters are best-effort (§3.2). Caller matches keys in memory.
+    pub async fn find_findings_by_test(&self, test_id: i64) -> Result<Vec<RemoteFinding>> {
+        let rows = self.list_all("findings/", &[("test", test_id.to_string())]).await?;
+        rows.iter()
+            .filter(|v| v.get("test").and_then(Value::as_i64) == Some(test_id))
             .map(RemoteFinding::from_value)
             .collect()
     }

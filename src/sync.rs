@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde_json::json;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -641,6 +641,8 @@ impl App {
         };
         let mut watermarks: Vec<Watermark> = Vec::new();
         let mut max_ts: Option<DateTime<Utc>> = None;
+        // §3.4 batching: one Findings fetch per machine (test), matched in memory.
+        let mut caches: HashMap<i64, FindingCache> = HashMap::new();
         for rev in &resolved {
             let row = &rows[rev.event_index];
             let occ = row.occurrence().expect("event validated");
@@ -653,7 +655,7 @@ impl App {
                     continue;
                 }
             };
-            let outcome = self.apply_event(row, &occ, &machine, rev, now).await?;
+            let outcome = self.apply_event(row, &occ, &machine, rev, now, &mut caches).await?;
             if outcome != EventOutcome::Dedup {
                 watermarks.push(Watermark {
                     key: occ.key(),
@@ -702,6 +704,7 @@ impl App {
         machine: &MachineMapping,
         rev: &ResolvedEvent,
         now: DateTime<Utc>,
+        caches: &mut HashMap<i64, FindingCache>,
     ) -> Result<EventOutcome> {
         if let Some(stored) = self.state.finding_get(&occ.key())? {
             if let Some(w) = &stored.last_event {
@@ -711,8 +714,17 @@ impl App {
             }
         }
 
+        // One paginated fetch per machine; subsequent events hit the in-memory cache.
+        let cache = match caches.entry(machine.test_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let fs = self.dojo.find_findings_by_test(machine.test_id).await?;
+                e.insert(FindingCache::from_findings(fs))
+            }
+        };
+
         let payload = self.build_payload(row, occ, machine, now, Some(rev.tuple.0));
-        let remote = self.resolve_remote_finding(machine, occ).await?;
+        let remote = self.resolve_remote_batched(occ, cache).await?;
         let state = remote_state(&remote);
 
         match domain::decide(rev.status, state) {
@@ -725,6 +737,17 @@ impl App {
                         &defectdojo::create_body(&payload),
                     )
                     .await?;
+                if let Some(c) = caches.get_mut(&machine.test_id) {
+                    let rf = RemoteFinding {
+                        id,
+                        active: true,
+                        mitigated: false,
+                        exceptioned: false,
+                        key: Some(payload.key.clone()),
+                    };
+                    c.by_id.insert(id, rf.clone());
+                    c.by_key.entry(payload.key.clone()).or_default().push(rf);
+                }
                 self.state.finding_upsert(&payload.key, occ, Some(id))?;
                 Ok(EventOutcome::Created)
             }
@@ -819,6 +842,36 @@ impl App {
         }
     }
 
+    /// Batched variant of §5.6 used by the delta phase: consult the per-test
+    /// snapshot first; only a stored id missing from the snapshot issues a single
+    /// GET (404 ⇒ repair per §5.6, otherwise the finding simply postdates the
+    /// snapshot).
+    async fn resolve_remote_batched(
+        &self,
+        occ: &Occurrence,
+        cache: &FindingCache,
+    ) -> Result<Option<RemoteFinding>> {
+        let key = occ.key();
+        let stored = self.state.finding_get(&key)?;
+        if let Some(fid) = stored.as_ref().and_then(|m| m.finding_id) {
+            if let Some(f) = cache.by_id.get(&fid) {
+                return Ok(Some(f.clone()));
+            }
+            match self.dojo.get_finding(fid).await {
+                Ok(f) => return Ok(Some(f)),
+                Err(SyncError::NotFound(_)) => self.state.finding_delete(&key)?,
+                Err(e) => return Err(e),
+            }
+        }
+        match cache.resolve_key(&key)? {
+            Some(f) => {
+                self.state.finding_upsert(&key, occ, Some(f.id))?;
+                Ok(Some(f.clone()))
+            }
+            None => Ok(None),
+        }
+    }
+
     // --------------------------------------------------------- payloads
 
     fn build_payload(
@@ -877,6 +930,37 @@ impl App {
             test_id: machine.test_id,
             endpoint_id: machine.endpoint_id,
             test_type_id: self.test_type_id,
+        }
+    }
+}
+
+/// In-memory snapshot of one Test's Findings, keyed both ways. Built once per
+/// machine per delta run; the delta phase resolves remote Findings from here
+/// instead of one `find_findings`/`get_finding` round trip per event.
+struct FindingCache {
+    by_key: HashMap<String, Vec<RemoteFinding>>,
+    by_id: HashMap<i64, RemoteFinding>,
+}
+
+impl FindingCache {
+    fn from_findings(fs: Vec<RemoteFinding>) -> Self {
+        let mut by_key: HashMap<String, Vec<RemoteFinding>> = HashMap::new();
+        let mut by_id = HashMap::new();
+        for f in fs {
+            if let Some(k) = &f.key {
+                by_key.entry(k.clone()).or_default().push(f.clone());
+            }
+            by_id.insert(f.id, f);
+        }
+        FindingCache { by_key, by_id }
+    }
+
+    /// Natural-key lookup preserving the ambiguous-match abort (§5.6 step 5).
+    fn resolve_key(&self, key: &str) -> Result<Option<&RemoteFinding>> {
+        match self.by_key.get(key).map(Vec::as_slice) {
+            None | Some([]) => Ok(None),
+            Some([f]) => Ok(Some(f)),
+            Some(_) => Err(SyncError::Abort("ambiguous finding lookup for key".into())),
         }
     }
 }
@@ -1156,5 +1240,137 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, "ev-1");
         assert_eq!(invalid, 3);
+    }
+
+    #[test]
+    fn finding_cache_resolves_by_key_and_id() {
+        use crate::defectdojo::RemoteFinding;
+        let f = |id: i64, key: Option<&str>| RemoteFinding { id, active: true, mitigated: false, exceptioned: false, key: key.map(String::from) };
+        let cache = FindingCache::from_findings(vec![f(1, Some("k1")), f(2, Some("k2")), f(3, None)]);
+        assert_eq!(cache.resolve_key("k1").unwrap().unwrap().id, 1);
+        assert!(cache.resolve_key("k3").unwrap().is_none()); // absent key
+        assert!(cache.resolve_key("k0").unwrap().is_none());
+        assert_eq!(cache.by_id.get(&3).unwrap().id, 3);      // keyless finding still id-resolvable
+    }
+
+    #[test]
+    fn finding_cache_ambiguous_key_aborts() {
+        use crate::defectdojo::RemoteFinding;
+        let f = |id: i64| RemoteFinding { id, active: true, mitigated: false, exceptioned: false, key: Some("dup".into()) };
+        let cache = FindingCache::from_findings(vec![f(1), f(2)]);
+        assert!(matches!(cache.resolve_key("dup"), Err(SyncError::Abort(_))));
+    }
+
+    #[tokio::test]
+    async fn batched_resolver_fetches_test_findings_once_and_repairs_stale_ids() {
+        use crate::defectdojo::DojoClient;
+        use secrecy::SecretString;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use url::Url;
+
+        // Distinct occurrences (different CVEs) so their identity keys differ.
+        let mk_occ = |cve: Option<&str>| Occurrence {
+            machine_id: "m-1".into(),
+            vendor: None,
+            name: Some("openssl".into()),
+            version: None,
+            cve: cve.map(str::to_string),
+        };
+        let occ_a = mk_occ(Some("CVE-2026-1")); // remote id 99
+        let occ_b = mk_occ(Some("CVE-2026-2")); // remote id 1
+        let key_a = occ_a.key();
+        let key_b = occ_b.key();
+
+        let list_body = format!(
+            r#"{{"results":[{{"id":1,"test":7,"unique_id_from_tool":"{key_b}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}},{{"id":99,"test":7,"unique_id_from_tool":"{key_a}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}}],"next":null}}"#
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&hits);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            // Serve until the two expected requests arrive (or a deadline passes)
+            // so join() below can never hang; assertions catch wrong counts.
+            while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                let mut request = [0; 8192];
+                let size = stream.read(&mut request).unwrap();
+                let req = String::from_utf8_lossy(&request[..size]);
+                let method = req.split_whitespace().next().unwrap().to_string();
+                let path = req.split_whitespace().nth(1).unwrap().to_string();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = if path.starts_with("/api/v2/findings/555/") {
+                    // §5.6 repair: the stored id is gone server-side.
+                    ("404 Not Found", r#"{"detail":"Not found."}"#.to_string())
+                } else if path.starts_with("/api/v2/findings/?") {
+                    // findings/?test=7 list: two findings, one per key.
+                    ("200 OK", list_body.clone())
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let dojo = DojoClient::new(reqwest::Client::new(), base, SecretString::new("token".into()), 1, 10);
+        let state = State::open_in_memory().unwrap();
+        let defender = DefenderClient::new(
+            reqwest::Client::new(),
+            Url::parse("https://api-eu.security.microsoft.com").unwrap(),
+            "tenant",
+            "client".into(),
+            SecretString::new("secret".into()),
+            "scope".into(),
+            1,
+            10,
+            100,
+            100,
+        );
+        let app = App {
+            cfg: Config::from_map(&[
+                ("DEFENDER_TENANT_ID", "t"), ("DEFENDER_CLIENT_ID", "c"),
+                ("DEFENDER_CLIENT_SECRET", "s"), ("DD_URL", "https://dojo.example"),
+                ("DD_API_TOKEN", "tok"),
+            ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap(),
+            state,
+            defender, // never awaited in this test
+            dojo,
+            product_type_id: 1,
+            test_type_id: 1,
+            environment_id: 1,
+        };
+        let machine = MachineMapping { machine_id: "m-1".into(), product_id: 1, engagement_id: 1, test_id: 7, endpoint_id: None, original_hostname: None, sanitised_hostname: "h".into(), os_platform: None, os_version: None, snapshot: None, deactivated_at: None };
+        app.state.machine_upsert(&machine).unwrap();
+        // Stored id 555 is NOT in the snapshot: forces the §5.6 repair GET.
+        app.state.finding_upsert(&key_a, &occ_a, Some(555)).unwrap();
+
+        let cache = FindingCache::from_findings(app.dojo.find_findings_by_test(7).await.unwrap());
+
+        // Repair path: 404 for 555 -> mapping dropped -> re-resolved from cache to 99.
+        let r1 = app.resolve_remote_batched(&occ_a, &cache).await.unwrap();
+        assert_eq!(r1.unwrap().id, 99);
+        assert_eq!(app.state.finding_get(&key_a).unwrap().unwrap().finding_id, Some(99));
+        // Cache hit for an unresolvable-by-id key: no network call at all.
+        let r2 = app.resolve_remote_batched(&occ_b, &cache).await.unwrap();
+        assert_eq!(r2.unwrap().id, 1);
+
+        server.join().unwrap();
+        let calls = hits.lock().unwrap();
+        // Exactly one list fetch for two resolutions, plus exactly one repair GET.
+        assert_eq!(calls.iter().filter(|c| c.contains("findings/?")).count(), 1, "list should be fetched once: {calls:?}");
+        assert_eq!(calls.iter().filter(|c| c.contains("/findings/555/")).count(), 1, "exactly one repair GET: {calls:?}");
     }
 }
