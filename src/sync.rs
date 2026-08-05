@@ -1007,7 +1007,7 @@ fn build_description(
     line("First Seen", first_seen.map(domain::rfc3339_utc));
     line("Last Seen", last_seen.map(domain::rfc3339_utc));
     line("RBAC Group", row.rbac_group());
-    s.push_str("--dxdds <3\n");
+    s.push_str("*--dxdds <3*\n");
     s
 }
 

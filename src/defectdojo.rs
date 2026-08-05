@@ -1,0 +1,493 @@
+//! §3 DefectDojo API v2 client: Token auth, DRF pagination safety, scoped
+//! natural-key resolution-then-create with post-failure reconciliation (§3.5),
+//! 404 repair signal, protocol/HTML detection, Finding payload builders.
+
+use reqwest::header::AUTHORIZATION;
+use reqwest::Client;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use tracing::warn;
+use url::Url;
+
+use crate::domain::truncate_utf8;
+use crate::error::{Result, SyncError};
+use crate::http;
+
+pub struct DojoClient {
+    http: Client,
+    base: Url,
+    token: SecretString,
+    max_attempts: u32,
+    max_pages: u32,
+    /// §3 V3_FEATURE_LOCATIONS mode: legacy endpoint writes are deprecated.
+    /// Auto-detected on the first 403 from endpoints/; endpoint association
+    /// then degrades to a no-op for the rest of the process lifetime.
+    pub locations_v3: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteFinding {
+    pub id: i64,
+    pub active: bool,
+    pub mitigated: bool,
+    pub exceptioned: bool,
+}
+
+/// §3.5 scoped natural key for a Finding: (test, unique_id_from_tool).
+/// Checked client-side because server-side filters are best-effort (§3.2).
+fn finding_matches(v: &Value, test_id: i64, key: &str) -> bool {
+    v.get("test").and_then(Value::as_i64) == Some(test_id)
+        && v.get("unique_id_from_tool").and_then(Value::as_str) == Some(key)
+}
+
+impl RemoteFinding {
+    fn from_value(v: &Value) -> Result<RemoteFinding> {
+        let id = v.get("id").and_then(Value::as_i64).ok_or_else(|| SyncError::Protocol("finding object missing id".into()))?;
+        let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        Ok(RemoteFinding {
+            id,
+            active: v.get("active").and_then(Value::as_bool).unwrap_or(true),
+            mitigated: b("is_mitigated"),
+            exceptioned: b("false_p") || b("out_of_scope") || b("risk_accepted"),
+        })
+    }
+}
+
+/// Fields the synchroniser builds for a Finding payload (§4.2).
+pub struct FindingPayload {
+    pub key: String,
+    pub title: String,
+    pub severity: &'static str,
+    pub numerical: &'static str,
+    pub date: String,
+    pub description: String,
+    pub mitigation: Option<String>,
+    pub component_name: Option<String>,
+    pub component_version: Option<String>,
+    pub cve: Option<String>,
+    pub verified: bool,
+    pub test_id: i64,
+    pub endpoint_id: Option<i64>,
+    pub test_type_id: i64,
+}
+
+fn descriptive(p: &FindingPayload, with_mitigation: bool) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("title".into(), json!(p.title));
+    m.insert("description".into(), json!(p.description));
+    m.insert("severity".into(), json!(p.severity));
+    m.insert("numerical_severity".into(), json!(p.numerical));
+    if let Some(c) = &p.component_name {
+        m.insert("component_name".into(), json!(c));
+    }
+    if let Some(c) = &p.component_version {
+        m.insert("component_version".into(), json!(c));
+    }
+    if let Some(cve) = &p.cve {
+        m.insert("vulnerability_ids".into(), json!([{"vulnerability_id": cve}]));
+    }
+    if let Some(eid) = p.endpoint_id {
+        m.insert("endpoints".into(), json!([eid]));
+    }
+    if with_mitigation {
+        if let Some(mt) = &p.mitigation {
+            m.insert("mitigation".into(), json!(mt));
+        }
+    }
+    m
+}
+
+pub fn create_body(p: &FindingPayload) -> Value {
+    let mut m = descriptive(p, true);
+    m.insert("date".into(), json!(p.date));
+    m.insert("unique_id_from_tool".into(), json!(p.key));
+    m.insert("found_by".into(), json!([p.test_type_id]));
+    m.insert("static_finding".into(), json!(true));
+    m.insert("dynamic_finding".into(), json!(false));
+    m.insert("test".into(), json!(p.test_id));
+    m.insert("active".into(), json!(true));
+    m.insert("is_mitigated".into(), json!(false));
+    m.insert("verified".into(), json!(p.verified));
+    Value::Object(m)
+}
+
+/// Refresh in place (active stable) or reopen (ordinary inactive/mitigated).
+pub fn refresh_body(p: &FindingPayload, reopen: bool) -> Value {
+    let mut m = descriptive(p, true);
+    m.insert("verified".into(), json!(p.verified));
+    if reopen {
+        m.insert("active".into(), json!(true));
+        m.insert("is_mitigated".into(), json!(false));
+    }
+    Value::Object(m)
+}
+
+/// §5.3 exceptioned refresh: descriptive/component/reference/severity only.
+/// Lifecycle, verified, and all exception flags omitted.
+pub fn exceptioned_refresh_body(p: &FindingPayload) -> Value {
+    Value::Object(descriptive(p, false))
+}
+
+/// §5.4 mitigate: lifecycle fields + optional mitigation guidance.
+/// Exception flags are omitted by the caller's choice of this body.
+/// `mitigated` (the timestamp) is NOT sent: editing it requires DefectDojo
+/// Pro's EDITABLE_MITIGATED_DATA; community servers reject it (HTTP 400) and
+/// manage the timestamp themselves.
+pub fn mitigate_body(mitigation: Option<String>) -> Value {
+    let mut m = Map::new();
+    m.insert("active".into(), json!(false));
+    m.insert("is_mitigated".into(), json!(true));
+    m.insert("verified".into(), json!(false));
+    if let Some(t) = mitigation {
+        m.insert("mitigation".into(), json!(t));
+    }
+    Value::Object(m)
+}
+
+pub(crate) fn value_id(v: &Value, label: &str) -> Result<i64> {
+    v.get("id").and_then(Value::as_i64).ok_or_else(|| {
+        SyncError::Protocol(format!("{label}: response missing numeric id"))
+    })
+}
+
+impl DojoClient {
+    pub fn new(http: Client, base: Url, token: SecretString, max_attempts: u32, max_pages: u32) -> Self {
+        DojoClient { http, base, token, max_attempts, max_pages, locations_v3: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v2/{}", self.base.as_str().trim_end_matches('/'), path)
+    }
+
+    fn auth(&self) -> String {
+        format!("Token {}", self.token.expose_secret())
+    }
+
+    async fn get_json(&self, url: &str, label: &str) -> Result<Value> {
+        let auth = self.auth();
+        let resp = http::send_with_retry("defectdojo", self.max_attempts, || {
+            self.http.get(url).header(AUTHORIZATION, &auth).header(reqwest::header::ACCEPT, "application/json")
+        })
+        .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(SyncError::NotFound(format!("GET {label}: 404")));
+        }
+        if !status.is_success() {
+            return Err(SyncError::DefectDojo(format!("GET {label} failed: HTTP {}", status.as_u16())));
+        }
+        http::json_body(resp, label).await
+    }
+
+    pub async fn check_auth(&self) -> Result<()> {
+        self.get_json(&format!("{}?limit=1", self.url("product_types/")), "product_types").await.map(|_| ())
+    }
+
+    /// §3.4 DRF pagination: all pages consumed unless uniqueness contract holds.
+    pub async fn list_all(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>> {
+        let mut url = Url::parse(&self.url(path)).map_err(|e| SyncError::Protocol(format!("bad DefectDojo URL: {e}")))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in params {
+                qp.append_pair(k, v);
+            }
+            qp.append_pair("limit", "100");
+        }
+        let mut seen = HashSet::new();
+        seen.insert(url.as_str().to_string());
+        let mut out = Vec::new();
+        let mut current = url.as_str().to_string();
+        for _ in 0..self.max_pages {
+            let v = self.get_json(&current, path).await?;
+            if let Some(results) = v.get("results").and_then(Value::as_array) {
+                out.extend(results.iter().cloned());
+            }
+            match v.get("next").and_then(Value::as_str) {
+                Some(next) => {
+                    current = http::validate_next_link(next, &self.base, &mut seen)?.as_str().to_string();
+                }
+                None => return Ok(out),
+            }
+        }
+        Err(SyncError::Abort(format!("DefectDojo pagination cap reached for {path}")))
+    }
+
+    /// §3.5 lookup-then-create with post-failure natural-key reconciliation.
+    /// `owned` filters candidate matches so name collisions are never adopted
+    /// wrongly (§3.6). After a transient POST failure, re-resolves before any
+    /// retry, never issuing a duplicate create (oracle 48).
+    pub async fn lookup_or_create<F>(
+        &self,
+        label: &str,
+        path: &str,
+        params: &[(&str, String)],
+        body: &Value,
+        owned: F,
+    ) -> Result<i64>
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let all = self.list_all(path, params).await?;
+        let matches: Vec<&Value> = all.iter().filter(|v| owned(v)).collect();
+        match matches.len() {
+            1 => return value_id(matches[0], label),
+            n if n > 1 => {
+                return Err(SyncError::Abort(format!("ambiguous {label} lookup: {n} matching objects"))); // §3.5
+            }
+            _ => {}
+        }
+        self.post_with_reconciliation(label, path, params, body, &owned).await
+    }
+
+    async fn post_with_reconciliation<F>(
+        &self,
+        label: &str,
+        path: &str,
+        params: &[(&str, String)],
+        body: &Value,
+        owned: &F,
+    ) -> Result<i64>
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self.post_once(path, body).await {
+                Ok(v) => return value_id(&v, label),
+                Err(SyncError::Transient(_)) if attempt < self.max_attempts => {
+                    tokio::time::sleep(http::backoff_delay(attempt)).await;
+                    let all = self.list_all(path, params).await?;
+                    let matches: Vec<&Value> = all.iter().filter(|v| owned(v)).collect();
+                    match matches.len() {
+                        1 => return value_id(matches[0], label),
+                        0 => continue,
+                        n => return Err(SyncError::Abort(format!("ambiguous {label} after retry: {n} matching objects"))),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Single POST attempt. Transient failures surface as `Transient` so the
+    /// caller reconciles before retrying (§8.3).
+    async fn post_once(&self, path: &str, body: &Value) -> Result<Value> {
+        let resp = match self.http.post(self.url(path)).header(AUTHORIZATION, self.auth()).json(body).send().await {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
+                return Err(SyncError::Transient(format!("POST {path}: transport error")))
+            }
+            Err(e) => return Err(SyncError::Http(e)),
+        };
+        let status = resp.status().as_u16();
+        if http::retryable_status(status) {
+            return Err(SyncError::Transient(format!("POST {path}: HTTP {status}")));
+        }
+        if !(200..300).contains(&status) {
+            let snippet = truncate_utf8(&resp.text().await.unwrap_or_default(), 500).to_string();
+            return Err(SyncError::DefectDojo(format!("POST {path} failed: HTTP {status}: {snippet}")));
+        }
+        http::json_body(resp, path).await
+    }
+
+    /// Idempotent PATCH (retryable). 404 surfaced as `NotFound` for repair (§5.6).
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<()> {
+        let auth = self.auth();
+        let url = self.url(path);
+        let resp = http::send_with_retry("defectdojo", self.max_attempts, || {
+            self.http.patch(&url).header(AUTHORIZATION, &auth).json(body)
+        })
+        .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(SyncError::NotFound(format!("PATCH {path}: 404")));
+        }
+        if !status.is_success() {
+            let snippet = truncate_utf8(&resp.text().await.unwrap_or_default(), 500).to_string();
+            return Err(SyncError::DefectDojo(format!("PATCH {path} failed: HTTP {}: {snippet}", status.as_u16())));
+        }
+        Ok(())
+    }
+
+    /// Resolve-or-create a legacy Endpoint (host+product). On a V3_FEATURE_LOCATIONS
+    /// deployment `POST endpoints/` returns 403; in that case the endpoint
+    /// association degrades to a no-op (display metadata, §3.8). Returns the
+    /// endpoint id when available, otherwise None.
+    pub async fn create_endpoint(&self, host: &str, product_id: i64) -> Result<Option<i64>> {
+        if self
+            .locations_v3
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
+        let params = vec![("host", host.to_string()), ("product", product_id.to_string())];
+        let all = self.list_all("endpoints/", &params).await?;
+        // Filter client-side: the host filter is supported on V3 GET, but be safe.
+        let owned: Vec<&Value> = all
+            .iter()
+            .filter(|v| v.get("host").and_then(Value::as_str).map(|s| s == host).unwrap_or(false))
+            .collect();
+        match owned.len() {
+            1 => return Ok(Some(value_id(owned[0], "endpoint")?)),
+            n if n > 1 => {
+                return Err(SyncError::Abort(format!("ambiguous endpoint lookup: {n} matching endpoints")))
+            }
+            _ => {}
+        }
+        let body = json!({ "host": host, "product": product_id });
+        match self.post_once("endpoints/", &body).await {
+            Ok(v) => Ok(Some(value_id(&v, "endpoint")?)),
+            Err(SyncError::DefectDojo(msg)) if msg.contains("V3_FEATURE_LOCATIONS") => {
+                warn!("DefectDojo V3_FEATURE_LOCATIONS is enabled: legacy endpoint writes are disabled.");
+                warn!("Host->Endpoint association will be skipped; Findings are still tracked per machine via the Test/Product hierarchy.");
+                warn!("Full V3 Locations wiring (url/location_products/location_findings) requires the target Pro OpenAPI schema (SPEC.md §3.2).");
+                self.locations_v3.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// §7.5 rename: patch the legacy endpoint host. No-op when no endpoint id (V3).
+    pub async fn patch_endpoint_host(&self, endpoint_id: i64, host: &str) -> Result<()> {
+        self.patch(&format!("endpoints/{}/", endpoint_id), &json!({ "host": host })).await
+    }
+
+    pub async fn get_finding(&self, id: i64) -> Result<RemoteFinding> {
+        let v = self.get_json(&self.url(&format!("findings/{id}/")), "finding").await?;
+        RemoteFinding::from_value(&v)
+    }
+
+    pub async fn find_findings(&self, test_id: i64, key: &str) -> Result<Vec<RemoteFinding>> {
+        let params = vec![("test", test_id.to_string()), ("unique_id_from_tool", key.to_string())];
+        let rows = self.list_all("findings/", &params).await?;
+        // §3.2 deployed schema is authoritative: DD silently ignores query
+        // filters it does not recognise (django-filter), so re-scope
+        // client-side on the Finding identity fields. Without this, every
+        // occurrence after the first would adopt that test's first Finding.
+        rows.iter()
+            .filter(|v| finding_matches(v, test_id, key))
+            .map(RemoteFinding::from_value)
+            .collect()
+    }
+
+    /// Create after the caller's scoped lookup proved absence; reconcile only
+    /// after a transient POST failure before retrying.
+    pub async fn create_finding(&self, test_id: i64, key: &str, body: &Value) -> Result<i64> {
+        let params = vec![("test", test_id.to_string()), ("unique_id_from_tool", key.to_string())];
+        self.post_with_reconciliation("finding", "findings/", &params, body, &|v| {
+            finding_matches(v, test_id, key)
+        })
+        .await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::SecretString;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn create_finding_posts_without_repeating_the_completed_lookup() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&methods);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let size = stream.read(&mut request).unwrap();
+            let method = String::from_utf8_lossy(&request[..size])
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            seen.lock().unwrap().push(method.clone());
+            let body = if method == "POST" {
+                r#"{"id":42}"#
+            } else {
+                r#"{"results":[{"id":99,"test":7,"unique_id_from_tool":"k1"}],"next":null}"#
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let client = DojoClient::new(
+            reqwest::Client::new(),
+            base,
+            SecretString::new("token".into()),
+            1,
+            10,
+        );
+
+        let id = client.create_finding(7, "k1", &json!({"test": 7})).await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(id, 42);
+        assert_eq!(*methods.lock().unwrap(), ["POST"]);
+    }
+
+    #[test]
+    fn finding_scoped_key_client_side() {
+        let a = json!({"id": 1, "test": 7, "unique_id_from_tool": "k1"});
+        let b = json!({"id": 2, "test": 7, "unique_id_from_tool": "k2"});
+        let c = json!({"id": 3, "test": 8, "unique_id_from_tool": "k1"});
+        assert!(finding_matches(&a, 7, "k1"));
+        assert!(!finding_matches(&b, 7, "k1")); // same test, different key
+        assert!(!finding_matches(&c, 7, "k1")); // same key, different test
+        // Missing fields never match (server ignored our filters → list rows).
+        assert!(!finding_matches(&json!({"id": 4}), 7, "k1"));
+    }
+
+    fn payload(key: &str) -> FindingPayload {
+        FindingPayload {
+            key: key.into(),
+            title: "t".into(),
+            severity: "High",
+            numerical: "S1",
+            date: "2026-01-01".into(),
+            description: "d".into(),
+            mitigation: None,
+            component_name: None,
+            component_version: None,
+            cve: None,
+            verified: false,
+            test_id: 7,
+            endpoint_id: None,
+            test_type_id: 3,
+        }
+    }
+
+    #[test]
+    fn reopen_body_omits_editable_mitigated_timestamp() {
+        let b = refresh_body(&payload("k"), true);
+        assert_eq!(b["active"], true);
+        assert_eq!(b["is_mitigated"], false);
+        assert!(
+            b.get("mitigated").is_none(),
+            "community edition rejects mitigated in PATCH (EDITABLE_MITIGATED_DATA=false)"
+        );
+    }
+
+    #[test]
+    fn mitigate_body_omits_editable_mitigated_timestamp() {
+        let b = mitigate_body(Some("apply vendor guidance".into()));
+        assert_eq!(b["active"], false);
+        assert_eq!(b["is_mitigated"], true);
+        assert_eq!(b["mitigation"], "apply vendor guidance");
+        assert!(
+            b.get("mitigated").is_none(),
+            "community edition rejects mitigated in PATCH (EDITABLE_MITIGATED_DATA=false)"
+        );
+    }
+}

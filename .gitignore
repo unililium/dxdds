@@ -1,0 +1,24 @@
+# Ignore everything by default
+*
+
+# Allow directory traversal
+!*/
+
+# Rust project files
+!.gitignore
+!Cargo.toml
+!Cargo.lock
+
+# Source code
+!src/**
+
+# Documentation and metadata
+!README*
+!LICENSE*
+!CHANGELOG*
+!CONTRIBUTING*
+!SECURITY.md
+!SPEC.md
+
+# Development configuration
+!.env.example
