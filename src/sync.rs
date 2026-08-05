@@ -54,6 +54,7 @@ struct DeltaSummary {
     deduplicated: u64,
     rbac_moves: u64,
     skipped: u64,
+    invalid: u64,
 }
 
 /// Outcome of resolving a vulnerability row's device reference.
@@ -273,12 +274,12 @@ impl App {
                     .map(domain::rfc3339_utc)
                     .unwrap_or_else(|| domain::rfc3339_utc(before));
                 info!(
-                    "run summary: phase=delta processed={} created={} refreshed={} reopened={} mitigated={} fixed_absent={} deduplicated={} rbac_moves={} skipped={} failed=0 cursor_before={} cursor_after={}",
-                    s.processed, s.created, s.refreshed, s.reopened, s.mitigated, s.fixed_absent, s.deduplicated, s.rbac_moves, s.skipped,
+                    "run summary: phase=delta processed={} created={} refreshed={} reopened={} mitigated={} fixed_absent={} deduplicated={} rbac_moves={} skipped={} invalid={} failed=0 cursor_before={} cursor_after={}",
+                    s.processed, s.created, s.refreshed, s.reopened, s.mitigated, s.fixed_absent, s.deduplicated, s.rbac_moves, s.skipped, s.invalid,
                     domain::rfc3339_utc(before), after_str
                 );
-                if s.skipped > 0 {
-                    warn!(skipped = s.skipped, "delta skipped rows for devices outside the active set or unresolvable (hashed ids at debug level)");
+                if s.skipped > 0 || s.invalid > 0 {
+                    warn!(skipped = s.skipped, invalid = s.invalid, "delta skipped rows (unresolvable devices and/or malformed events; hashed ids at debug level)");
                 }
                 Ok(())
             }
@@ -631,13 +632,13 @@ impl App {
         }
         let rows = self.defender.fetch_delta(since).await?;
 
-        let mut events = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            events.push(validate_event(row, i)?);
-        }
+        let (events, invalid_rows) = collect_events(&rows);
         let resolved = domain::resolve_events(events);
 
-        let mut s = DeltaSummary::default();
+        let mut s = DeltaSummary {
+            invalid: invalid_rows,
+            ..Default::default()
+        };
         let mut watermarks: Vec<Watermark> = Vec::new();
         let mut max_ts: Option<DateTime<Utc>> = None;
         for rev in &resolved {
@@ -880,38 +881,59 @@ impl App {
     }
 }
 
-fn validate_event(row: &VulnRow, index: usize) -> Result<Event> {
-    let occ = row
-        .occurrence()
-        .ok_or_else(|| SyncError::Abort(format!("delta row {index}: missing deviceId")))?;
-    let id = row
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SyncError::Abort(format!("delta row {index}: missing event id")))?
-        .to_string();
-    let ts = row
-        .event_timestamp
-        .as_deref()
-        .and_then(domain::parse_source_ts)
-        .ok_or_else(|| {
-            SyncError::Abort(format!("delta row {index}: missing/invalid eventTimestamp"))
-        })?;
-    let status = row
-        .status
-        .as_deref()
-        .and_then(domain::Status::parse)
-        .ok_or_else(|| {
-            SyncError::Abort(format!("delta row {index}: missing/unknown delta status"))
-        })?;
+/// Reason + hashed device for a malformed delta row. Carries only safe values.
+#[derive(Debug)]
+struct SkipRow {
+    reason: &'static str,
+    device_hash: Option<String>,
+}
+
+/// §5.2 (amended): a row failing any event check is skipped, never an abort.
+fn validate_event(row: &VulnRow, index: usize) -> std::result::Result<Event, SkipRow> {
+    let Some(occ) = row.occurrence() else {
+        return Err(SkipRow { reason: "missing deviceId", device_hash: None });
+    };
+    let hash = Some(domain::source_hash12(&occ.machine_id));
+    let Some(id) = row.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(SkipRow { reason: "missing event id", device_hash: hash });
+    };
+    let Some(ts) = row.event_timestamp.as_deref().and_then(domain::parse_source_ts) else {
+        return Err(SkipRow { reason: "missing/invalid eventTimestamp", device_hash: hash });
+    };
+    let Some(status) = row.status.as_deref().and_then(domain::Status::parse) else {
+        return Err(SkipRow { reason: "missing/unknown status", device_hash: hash });
+    };
     Ok(Event {
         key: occ.key(),
         ts,
-        id,
+        id: id.to_string(),
         status,
         index,
     })
+}
+
+/// Partition delta rows into valid events and a count of malformed ones.
+/// Each skipped row is logged at debug with a hashed device id (§10.3);
+/// the aggregate is reported via the run summary (`invalid=` counter).
+fn collect_events(rows: &[VulnRow]) -> (Vec<Event>, u64) {
+    let mut events = Vec::with_capacity(rows.len());
+    let mut invalid = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        match validate_event(row, i) {
+            Ok(e) => events.push(e),
+            Err(sk) => {
+                invalid += 1;
+                debug!(
+                    phase = "delta",
+                    row = i,
+                    reason = sk.reason,
+                    device = ?sk.device_hash,
+                    "delta row skipped: malformed event"
+                );
+            }
+        }
+    }
+    (events, invalid)
 }
 
 fn remote_state(remote: &Option<RemoteFinding>) -> FindingState {
@@ -1085,5 +1107,54 @@ mod tests {
             decide_resolution(None, false),
             MachineResolution::Skip("unresolved device reference")
         ));
+    }
+
+    #[test]
+    fn validate_event_rejects_each_malformed_case() {
+        let row = |device: Option<&str>, id: Option<&str>, ts: Option<&str>, status: Option<&str>| {
+            serde_json::from_value::<VulnRow>(serde_json::json!({
+                "deviceId": device,
+                "id": id,
+                "eventTimestamp": ts,
+                "status": status,
+                "softwareName": "openssl",
+            }))
+            .unwrap()
+        };
+        let valid = row(Some("m-1"), Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("New"));
+        let e = validate_event(&valid, 0).expect("valid row parses");
+        assert_eq!(e.key, valid.occurrence().unwrap().key());
+        assert_eq!(e.index, 0);
+
+        let cases: Vec<(&str, VulnRow)> = vec![
+            ("missing deviceId", row(None, Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("New"))),
+            ("missing event id", row(Some("m-1"), None, Some("2026-07-10T03:30:05Z"), Some("New"))),
+            ("missing/invalid eventTimestamp", row(Some("m-1"), Some("ev-1"), Some("not-a-date"), Some("New"))),
+            ("missing/unknown status", row(Some("m-1"), Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("Exploded"))),
+        ];
+        for (reason, r) in cases {
+            let err = validate_event(&r, 1).expect_err("must be rejected");
+            assert_eq!(err.reason, reason, "wrong reason for {reason}");
+        }
+    }
+
+    #[test]
+    fn collect_events_skips_and_counts_malformed() {
+        let mk = |device: &str, id: &str, ts: &str, status: &str| {
+            serde_json::from_value::<VulnRow>(serde_json::json!({
+                "deviceId": device, "id": id, "eventTimestamp": ts, "status": status,
+            }))
+            .unwrap()
+        };
+        let rows = vec![
+            mk("m-1", "ev-1", "2026-07-10T03:30:05Z", "New"),
+            mk("m-1", "ev-2", "2026-07-10T03:30:06Z", "Bogus"),   // bad status
+            mk("m-2", "ev-3", "garbage", "Fixed"),                // bad ts
+            mk("",      "ev-4", "2026-07-10T03:30:07Z", "New"),   // empty deviceId
+        ];
+        let (events, invalid) = collect_events(&rows);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "ev-1");
+        assert_eq!(invalid, 3);
     }
 }
