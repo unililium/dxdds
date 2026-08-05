@@ -34,7 +34,7 @@ pub struct Machine {
     pub os_version: Option<String>,
     #[serde(default)]
     pub os_architecture: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_string_or_int")]
     pub os_build: Option<String>,
     #[serde(default)]
     pub last_seen: Option<String>,
@@ -48,6 +48,20 @@ pub struct Machine {
     pub is_excluded: Option<bool>,
     #[serde(default)]
     pub version: Option<String>,
+}
+
+/// DTO tolerance (§2): Defender returns `osBuild` as a string on some tenants
+/// and as an integer on others; accept both, plus null/absent.
+fn opt_string_or_int<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Null => None,
+        _ => None,
+    })
 }
 
 impl Machine {
@@ -403,5 +417,16 @@ mod tests {
         let m2: Machine = serde_json::from_value(serde_json::json!({"id": "m-2"})).unwrap();
         assert!(!m2.excluded());
         assert!(m2.managed_by.is_none());
+    }
+
+    #[test]
+    fn machine_parses_integer_os_build() {
+        // Some tenants return osBuild as an integer (e.g. 26200), not a string.
+        let m: Machine = serde_json::from_value(serde_json::json!({
+            "id": "m-1",
+            "osBuild": 26200
+        }))
+        .unwrap();
+        assert_eq!(m.os_build.as_deref(), Some("26200"));
     }
 }
