@@ -509,7 +509,8 @@ Status comparison is case-insensitive after trimming.
 | Updated | Same as New |
 | Fixed | Mitigate an existing Finding; do not create a closed Finding |
 
-Missing or unknown status MUST abort Delta and leave the cursor unchanged.
+Missing or unknown status MUST skip the row, increment the invalid-row counter,
+and leave the cursor unchanged for that row. The run MUST NOT abort on such rows.
 
 ## 5.2 Event validation and ordering
 
@@ -520,6 +521,11 @@ Every delta event MUST have:
 - a valid timezone-aware `eventTimestamp`;
 - a supported status;
 - a resolvable machine.
+
+A Delta row failing any of these checks MUST be skipped and counted as invalid;
+it MUST NOT abort the run. The invalid-row count is reported in the run summary
+(§10.2) and MUST NOT advance the cursor. Each skipped row MUST be logged with
+safe values only (§10.3).
 
 Events MUST be normalised and sorted by:
 
@@ -771,9 +777,7 @@ If `computerDnsName` is empty or sanitises to empty, derive a stable display hos
 
 Baseline or Delta MUST abort on:
 
-- missing/unknown delta status;
-- missing/invalid delta event timestamp or event ID;
-- invalid occurrence identity;
+- invalid occurrence identity in a Baseline row;
 - unresolved or ambiguous device reference;
 - ambiguous DefectDojo natural-key lookup;
 - malformed or cross-origin pagination link;
@@ -782,7 +786,9 @@ Baseline or Delta MUST abort on:
 - state persistence failure;
 - lock loss or database corruption.
 
-Per-row errors MUST NOT be swallowed.
+Per-row errors MUST NOT be silently swallowed: malformed Delta rows are skipped
+and counted per §5.2 (never aborting), while every other per-row error must be
+surfaced, counted, and logged with safe values.
 
 ## 8.2 Retry policy
 
@@ -953,7 +959,7 @@ Per-row logs may include only safe values such as hashed occurrence key, source 
 Examples:
 
 ```text
-run summary: phase=delta processed=42 created=5 refreshed=10 reopened=2 mitigated=3 fixed_absent=1 deduplicated=21 failed=0 cursor_before=... cursor_after=...
+run summary: phase=delta processed=42 created=5 refreshed=10 reopened=2 mitigated=3 fixed_absent=1 deduplicated=21 invalid=0 failed=0 cursor_before=... cursor_after=...
 run summary: phase=assets seen=805 eligible=800 synced=800 renamed=2 deactivated=1 reactivated=0 failed=0 snapshot_complete=true
 run summary: phase=baseline processed=12000 created=9000 refreshed=3000 failed=0
 ```
@@ -990,6 +996,7 @@ machines_deactivated_total
 findings_created_total
 findings_refreshed_total
 findings_reopened_total
+events_invalid_total
 findings_mitigated_total
 events_deduplicated_total
 rbac_moves_resolved_total
@@ -1035,7 +1042,7 @@ The implementation is complete only when all tests below are demonstrably satisf
 13. RBAC `Fixed + New` pair for the same occurrence/time leaves the Finding active.
 14. Unknown status aborts and leaves cursor unchanged.
 15. Missing/invalid timestamp aborts and leaves cursor unchanged.
-16. Missing event ID aborts and leaves cursor unchanged.
+16. Missing event ID is skipped and counted; the cursor is unchanged.
 
 ## Cursor and baseline
 
