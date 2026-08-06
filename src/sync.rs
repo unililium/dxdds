@@ -669,7 +669,9 @@ impl App {
                     continue;
                 }
             };
-            let outcome = self.apply_event(row, &occ, &machine, rev, now, &mut caches).await?;
+            let outcome = self
+                .apply_event(row, &occ, &machine, rev, now, &mut caches)
+                .await?;
             if outcome != EventOutcome::Dedup {
                 watermarks.push(Watermark {
                     key: occ.key(),
@@ -902,7 +904,7 @@ impl App {
             row.exploitability_level.as_deref(),
         );
         if unknown_exploit {
-            warn!("unknown exploitabilityLevel value observed (counter incremented; raw value not logged)");
+            warn!("unknown exploitabilityLevel value observed {:?} (counter incremented; raw value not logged)", row.exploitability_level);
         }
         let first_seen = row
             .first_seen_timestamp
@@ -992,17 +994,33 @@ struct SkipRow {
 /// §5.2 (amended): a row failing any event check is skipped, never an abort.
 fn validate_event(row: &VulnRow, index: usize) -> std::result::Result<Event, SkipRow> {
     let Some(occ) = row.occurrence() else {
-        return Err(SkipRow { reason: "missing deviceId", device_hash: None });
+        return Err(SkipRow {
+            reason: "missing deviceId",
+            device_hash: None,
+        });
     };
     let hash = Some(domain::source_hash12(&occ.machine_id));
     let Some(id) = row.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(SkipRow { reason: "missing event id", device_hash: hash });
+        return Err(SkipRow {
+            reason: "missing event id",
+            device_hash: hash,
+        });
     };
-    let Some(ts) = row.event_timestamp.as_deref().and_then(domain::parse_source_ts) else {
-        return Err(SkipRow { reason: "missing/invalid eventTimestamp", device_hash: hash });
+    let Some(ts) = row
+        .event_timestamp
+        .as_deref()
+        .and_then(domain::parse_source_ts)
+    else {
+        return Err(SkipRow {
+            reason: "missing/invalid eventTimestamp",
+            device_hash: hash,
+        });
     };
     let Some(status) = row.status.as_deref().and_then(domain::Status::parse) else {
-        return Err(SkipRow { reason: "missing/unknown status", device_hash: hash });
+        return Err(SkipRow {
+            reason: "missing/unknown status",
+            device_hash: hash,
+        });
     };
     Ok(Event {
         key: occ.key(),
@@ -1218,7 +1236,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(file_path_value(&row).unwrap(), "C:\\a, D:\\b, HKLM\\S\\v");
-        let none: VulnRow = serde_json::from_value(serde_json::json!({"deviceId": "machine-1"})).unwrap();
+        let none: VulnRow =
+            serde_json::from_value(serde_json::json!({"deviceId": "machine-1"})).unwrap();
         assert!(file_path_value(&none).is_none());
     }
 
@@ -1258,26 +1277,54 @@ mod tests {
 
     #[test]
     fn validate_event_rejects_each_malformed_case() {
-        let row = |device: Option<&str>, id: Option<&str>, ts: Option<&str>, status: Option<&str>| {
-            serde_json::from_value::<VulnRow>(serde_json::json!({
-                "deviceId": device,
-                "id": id,
-                "eventTimestamp": ts,
-                "status": status,
-                "softwareName": "openssl",
-            }))
-            .unwrap()
-        };
-        let valid = row(Some("m-1"), Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("New"));
+        let row =
+            |device: Option<&str>, id: Option<&str>, ts: Option<&str>, status: Option<&str>| {
+                serde_json::from_value::<VulnRow>(serde_json::json!({
+                    "deviceId": device,
+                    "id": id,
+                    "eventTimestamp": ts,
+                    "status": status,
+                    "softwareName": "openssl",
+                }))
+                .unwrap()
+            };
+        let valid = row(
+            Some("m-1"),
+            Some("ev-1"),
+            Some("2026-07-10T03:30:05Z"),
+            Some("New"),
+        );
         let e = validate_event(&valid, 0).expect("valid row parses");
         assert_eq!(e.key, valid.occurrence().unwrap().key());
         assert_eq!(e.index, 0);
 
         let cases: Vec<(&str, VulnRow)> = vec![
-            ("missing deviceId", row(None, Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("New"))),
-            ("missing event id", row(Some("m-1"), None, Some("2026-07-10T03:30:05Z"), Some("New"))),
-            ("missing/invalid eventTimestamp", row(Some("m-1"), Some("ev-1"), Some("not-a-date"), Some("New"))),
-            ("missing/unknown status", row(Some("m-1"), Some("ev-1"), Some("2026-07-10T03:30:05Z"), Some("Exploded"))),
+            (
+                "missing deviceId",
+                row(
+                    None,
+                    Some("ev-1"),
+                    Some("2026-07-10T03:30:05Z"),
+                    Some("New"),
+                ),
+            ),
+            (
+                "missing event id",
+                row(Some("m-1"), None, Some("2026-07-10T03:30:05Z"), Some("New")),
+            ),
+            (
+                "missing/invalid eventTimestamp",
+                row(Some("m-1"), Some("ev-1"), Some("not-a-date"), Some("New")),
+            ),
+            (
+                "missing/unknown status",
+                row(
+                    Some("m-1"),
+                    Some("ev-1"),
+                    Some("2026-07-10T03:30:05Z"),
+                    Some("Exploded"),
+                ),
+            ),
         ];
         for (reason, r) in cases {
             let err = validate_event(&r, 1).expect_err("must be rejected");
@@ -1295,9 +1342,9 @@ mod tests {
         };
         let rows = vec![
             mk("m-1", "ev-1", "2026-07-10T03:30:05Z", "New"),
-            mk("m-1", "ev-2", "2026-07-10T03:30:06Z", "Bogus"),   // bad status
-            mk("m-2", "ev-3", "garbage", "Fixed"),                // bad ts
-            mk("",      "ev-4", "2026-07-10T03:30:07Z", "New"),   // empty deviceId
+            mk("m-1", "ev-2", "2026-07-10T03:30:06Z", "Bogus"), // bad status
+            mk("m-2", "ev-3", "garbage", "Fixed"),              // bad ts
+            mk("", "ev-4", "2026-07-10T03:30:07Z", "New"),      // empty deviceId
         ];
         let (events, invalid) = collect_events(&rows);
         assert_eq!(events.len(), 1);
@@ -1308,18 +1355,31 @@ mod tests {
     #[test]
     fn finding_cache_resolves_by_key_and_id() {
         use crate::defectdojo::RemoteFinding;
-        let f = |id: i64, key: Option<&str>| RemoteFinding { id, active: true, mitigated: false, exceptioned: false, key: key.map(String::from) };
-        let cache = FindingCache::from_findings(vec![f(1, Some("k1")), f(2, Some("k2")), f(3, None)]);
+        let f = |id: i64, key: Option<&str>| RemoteFinding {
+            id,
+            active: true,
+            mitigated: false,
+            exceptioned: false,
+            key: key.map(String::from),
+        };
+        let cache =
+            FindingCache::from_findings(vec![f(1, Some("k1")), f(2, Some("k2")), f(3, None)]);
         assert_eq!(cache.resolve_key("k1").unwrap().unwrap().id, 1);
         assert!(cache.resolve_key("k3").unwrap().is_none()); // absent key
         assert!(cache.resolve_key("k0").unwrap().is_none());
-        assert_eq!(cache.by_id.get(&3).unwrap().id, 3);      // keyless finding still id-resolvable
+        assert_eq!(cache.by_id.get(&3).unwrap().id, 3); // keyless finding still id-resolvable
     }
 
     #[test]
     fn finding_cache_ambiguous_key_aborts() {
         use crate::defectdojo::RemoteFinding;
-        let f = |id: i64| RemoteFinding { id, active: true, mitigated: false, exceptioned: false, key: Some("dup".into()) };
+        let f = |id: i64| RemoteFinding {
+            id,
+            active: true,
+            mitigated: false,
+            exceptioned: false,
+            key: Some("dup".into()),
+        };
         let cache = FindingCache::from_findings(vec![f(1), f(2)]);
         assert!(matches!(cache.resolve_key("dup"), Err(SyncError::Abort(_))));
     }
@@ -1388,7 +1448,13 @@ mod tests {
         });
 
         let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let dojo = DojoClient::new(reqwest::Client::new(), base, SecretString::new("token".into()), 1, 10);
+        let dojo = DojoClient::new(
+            reqwest::Client::new(),
+            base,
+            SecretString::new("token".into()),
+            1,
+            10,
+        );
         let state = State::open_in_memory().unwrap();
         let defender = DefenderClient::new(
             reqwest::Client::new(),
@@ -1403,11 +1469,19 @@ mod tests {
             100,
         );
         let app = App {
-            cfg: Config::from_map(&[
-                ("DEFENDER_TENANT_ID", "t"), ("DEFENDER_CLIENT_ID", "c"),
-                ("DEFENDER_CLIENT_SECRET", "s"), ("DD_URL", "https://dojo.example"),
-                ("DD_API_TOKEN", "tok"),
-            ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap(),
+            cfg: Config::from_map(
+                &[
+                    ("DEFENDER_TENANT_ID", "t"),
+                    ("DEFENDER_CLIENT_ID", "c"),
+                    ("DEFENDER_CLIENT_SECRET", "s"),
+                    ("DD_URL", "https://dojo.example"),
+                    ("DD_API_TOKEN", "tok"),
+                ]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            )
+            .unwrap(),
             state,
             defender, // never awaited in this test
             dojo,
@@ -1415,7 +1489,19 @@ mod tests {
             test_type_id: 1,
             environment_id: 1,
         };
-        let machine = MachineMapping { machine_id: "m-1".into(), product_id: 1, engagement_id: 1, test_id: 7, endpoint_id: None, original_hostname: None, sanitised_hostname: "h".into(), os_platform: None, os_version: None, snapshot: None, deactivated_at: None };
+        let machine = MachineMapping {
+            machine_id: "m-1".into(),
+            product_id: 1,
+            engagement_id: 1,
+            test_id: 7,
+            endpoint_id: None,
+            original_hostname: None,
+            sanitised_hostname: "h".into(),
+            os_platform: None,
+            os_version: None,
+            snapshot: None,
+            deactivated_at: None,
+        };
         app.state.machine_upsert(&machine).unwrap();
         // Stored id 555 is NOT in the snapshot: forces the §5.6 repair GET.
         app.state.finding_upsert(&key_a, &occ_a, Some(555)).unwrap();
@@ -1425,7 +1511,10 @@ mod tests {
         // Repair path: 404 for 555 -> mapping dropped -> re-resolved from cache to 99.
         let r1 = app.resolve_remote_batched(&occ_a, &cache).await.unwrap();
         assert_eq!(r1.unwrap().id, 99);
-        assert_eq!(app.state.finding_get(&key_a).unwrap().unwrap().finding_id, Some(99));
+        assert_eq!(
+            app.state.finding_get(&key_a).unwrap().unwrap().finding_id,
+            Some(99)
+        );
         // Cache hit for an unresolvable-by-id key: no network call at all.
         let r2 = app.resolve_remote_batched(&occ_b, &cache).await.unwrap();
         assert_eq!(r2.unwrap().id, 1);
@@ -1433,7 +1522,18 @@ mod tests {
         server.join().unwrap();
         let calls = hits.lock().unwrap();
         // Exactly one list fetch for two resolutions, plus exactly one repair GET.
-        assert_eq!(calls.iter().filter(|c| c.contains("findings/?")).count(), 1, "list should be fetched once: {calls:?}");
-        assert_eq!(calls.iter().filter(|c| c.contains("/findings/555/")).count(), 1, "exactly one repair GET: {calls:?}");
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("findings/?")).count(),
+            1,
+            "list should be fetched once: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.contains("/findings/555/"))
+                .count(),
+            1,
+            "exactly one repair GET: {calls:?}"
+        );
     }
 }

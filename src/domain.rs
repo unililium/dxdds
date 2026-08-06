@@ -441,14 +441,13 @@ pub struct MachineDesc<'a> {
     pub managed_by: Option<&'a str>,
 }
 
-/// §4.5 product description. Never includes evidence paths or secrets.
 pub fn product_description(base: &str, m: &MachineDesc) -> String {
     let mut s = String::new();
     s.push_str(base.trim());
     s.push('\n');
     s.push_str(&ownership_marker(m.machine_id));
     s.push('\n');
-    desc_line(&mut s, "Original Hostname", m.original_hostname);
+    desc_line(&mut s, "Hostname", m.original_hostname);
     desc_line(&mut s, "OS Platform", m.os_platform);
     desc_line(&mut s, "Version", m.version);
     desc_line(&mut s, "OS Build", m.os_build);
@@ -844,7 +843,12 @@ mod tests {
     #[test]
     fn mitigation_text_appends_update_url_link() {
         assert_eq!(
-            mitigation_text(Some("KB500000"), Some("https://support.microsoft.com/kb/500000"), Some("openssl")).unwrap(),
+            mitigation_text(
+                Some("KB500000"),
+                Some("https://support.microsoft.com/kb/500000"),
+                Some("openssl")
+            )
+            .unwrap(),
             "KB500000\n[Recommended security update](https://support.microsoft.com/kb/500000)"
         );
         // URL with vendor-guidance fallback; URL alone when no software either.
