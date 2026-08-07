@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::defectdojo::{self, value_id, FindingPayload, RemoteFinding};
+use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFinding};
 use crate::defender::{DefenderClient, Machine, VulnRow};
 use crate::domain::{self, Action, Event, FindingState, Occurrence, ResolvedEvent, Status};
 use crate::error::{safe_code, Result, SyncError};
@@ -104,6 +104,25 @@ pub fn build_http_client(cfg: &Config) -> Result<Client> {
     b.build().map_err(SyncError::Http)
 }
 
+/// Reference entities (product type / test type / environment) are matched
+/// by name client-side because DRF ignores unknown filter params (§3.2).
+async fn ensure_named(dojo: &DojoClient, label: &str, path: &str, name: &str) -> Result<i64> {
+    let n = name.to_string();
+    dojo.lookup_or_create(
+        label,
+        path,
+        &[("name", n.clone())],
+        &json!({ "name": n.clone() }),
+        move |v| {
+            v.get("name")
+                .and_then(Value::as_str)
+                .map(|s| s == n)
+                .unwrap_or(false)
+        },
+    )
+    .await
+}
+
 impl App {
     /// §9.4 startup checks: Defender token + machines access, DD auth, reference
     /// entity resolution/creation. Failure is a startup failure (exit 2).
@@ -159,50 +178,6 @@ impl App {
             test_type_id,
             environment_id,
         })
-    }
-
-    /// Reference entities (product type / test type / environment) are matched
-    /// by name client-side because DRF ignores unknown filter params (§3.2).
-    async fn ensure_named(&self, label: &str, path: &str, name: &str) -> Result<i64> {
-        let n = name.to_string();
-        self.dojo
-            .lookup_or_create(
-                label,
-                path,
-                &[("name", n.clone())],
-                &json!({ "name": n.clone() }),
-                move |v| {
-                    v.get("name")
-                        .and_then(Value::as_str)
-                        .map(|s| s == n)
-                        .unwrap_or(false)
-                },
-            )
-            .await
-    }
-
-    /// Reference entities (product type / test type / environment) are matched
-    /// by name client-side because DRF ignores unknown filter params (§3.2).
-    async fn ensure_named(
-        dojo: &DojoClient,
-        label: &str,
-        path: &str,
-        name: &str,
-    ) -> Result<i64> {
-        let n = name.to_string();
-        dojo.lookup_or_create(
-            label,
-            path,
-            &[("name", n.clone())],
-            &json!({ "name": n.clone() }),
-            move |v| {
-                v.get("name")
-                    .and_then(Value::as_str)
-                    .map(|s| s == n)
-                    .unwrap_or(false)
-            },
-        )
-        .await
     }
 
     pub async fn run_once(&self, mode: &str) -> Result<()> {
