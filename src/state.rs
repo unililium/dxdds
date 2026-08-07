@@ -486,10 +486,12 @@ mod tests {
         s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
         assert!(s.get_cursor().unwrap().is_none());
 
-        s.commit_delta(Some(ts(5)), ts(6), &[wm("k1", "m1", 4)]).unwrap();
+        let w4 = wm("k1", "m1", 4);
+        let key4 = w4.occ.key();
+        s.commit_delta(Some(ts(5)), ts(6), &[w4]).unwrap();
         assert_eq!(s.get_cursor().unwrap(), Some(ts(5)));
 
-        let f = s.finding_get("k1").unwrap().unwrap();
+        let f = s.finding_get(&key4).unwrap().unwrap();
         assert_eq!(f.finding_id, None);
         assert_eq!(f.last_event.as_ref().unwrap().1, "ev-4");
 
@@ -499,9 +501,9 @@ mod tests {
 
         // watermark update does not clobber a stored finding id
         let occ = Occurrence { machine_id: "m1".into(), vendor: None, name: Some("openssl".into()), version: None, cve: None };
-        s.finding_upsert("k1", &occ, Some(4242)).unwrap();
+        s.finding_upsert(&key4, &occ, Some(4242)).unwrap();
         s.commit_delta(Some(ts(8)), ts(8), &[wm("k1", "m1", 8)]).unwrap();
-        let f = s.finding_get("k1").unwrap().unwrap();
+        let f = s.finding_get(&key4).unwrap().unwrap();
         assert_eq!(f.finding_id, Some(4242));
         assert_eq!(f.last_event.as_ref().unwrap().1, "ev-8");
     }
