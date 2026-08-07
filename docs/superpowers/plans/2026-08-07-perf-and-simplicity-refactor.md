@@ -32,7 +32,7 @@
 - Consumes: nothing new.
 - Produces: `fn opt_f64<'de, D>(d: D) -> std::result::Result<Option<f64>, D::Error> where D: serde::Deserializer<'de>` — used by Task 3's `build_description` CVSS line (unchanged call site).
 
-- [ ] **Step 1: Write the failing test** (append to defender.rs tests)
+- [x] **Step 1: Write the failing test** (append to defender.rs tests)
 
 ```rust
 #[test]
@@ -54,9 +54,9 @@ fn cvss_accepts_number_string_and_absent() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails** — `cargo test cvss_accepts` → FAIL (string case deserializes as None).
+- [x] **Step 2: Run it to verify it fails** — `cargo test cvss_accepts` → FAIL (string case deserializes as None).
 
-- [ ] **Step 3: Implement** — add `opt_f64` next to `opt_string_or_int`:
+- [x] **Step 3: Implement** — add `opt_f64` next to `opt_string_or_int`:
 
 ```rust
 /// DTO tolerance: `cvssScore` may arrive as a number or a string across tenants.
@@ -74,8 +74,8 @@ where
 
 Change `pub cvss_score: Option<f64>` to `#[serde(default, deserialize_with = "opt_f64")] pub cvss_score: Option<f64>`.
 
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` (all green, 55 total).
-- [ ] **Step 5: Commit** — `cargo fmt` then `git add src/defender.rs && git commit -m "fix: tolerate string or numeric cvssScore from Defender (was dropping CVSS line)"`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` (all green, 55 total).
+- [x] **Step 5: Commit** — `cargo fmt` then `git add src/defender.rs && git commit -m "fix: tolerate string or numeric cvssScore from Defender (was dropping CVSS line)"`.
 
 ---
 
@@ -89,7 +89,7 @@ Change `pub cvss_score: Option<f64>` to `#[serde(default, deserialize_with = "op
 - Consumes: nothing new.
 - Produces: `async fn fetch_pages<T: serde::de::DeserializeOwned>(&self, first_url: String, row_word: &'static str) -> Result<Vec<T>>` and pure `fn parse_rows<T: serde::de::DeserializeOwned>(rows: &[Value], start: usize, row_word: &str) -> Result<Vec<T>>` (error messages: `"{row_word} row {start+i}: {e}"`). `fetch_machines` → `Vec<Machine>`, `fetch_baseline`/`fetch_delta` → `Vec<VulnRow>`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -100,9 +100,9 @@ fn parse_rows_reports_global_row_index() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails** — `cargo test parse_rows_reports` → FAIL (function not defined).
+- [x] **Step 2: Run it to verify it fails** — `cargo test parse_rows_reports` → FAIL (function not defined).
 
-- [ ] **Step 3: Implement** — make `fetch_pages` generic; parse each page's `value` items into `T` with a running offset:
+- [x] **Step 3: Implement** — make `fetch_pages` generic; parse each page's `value` items into `T` with a running offset:
 
 ```rust
 fn parse_rows<T: serde::de::DeserializeOwned>(rows: &[Value], start: usize, row_word: &str) -> Result<Vec<T>> {
@@ -132,8 +132,8 @@ self.fetch_pages(format!("{}/api/machines/SoftwareVulnerabilityChangesByMachine?
 
 and delete `parse_vuln_rows`. Note `serde_json::from_value(v.clone())` — `fetch_pages` currently stores owned `Value`s in `out`; the per-page parse avoids keeping *all* pages' `Value`s alive at once (that is the memory win).
 
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` (all green). Existing `machine_parses_*` tests unchanged.
-- [ ] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: parse Defender pages as they arrive (halves baseline peak memory)"`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` (all green). Existing `machine_parses_*` tests unchanged.
+- [x] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: parse Defender pages as they arrive (halves baseline peak memory)"`.
 
 ---
 
@@ -142,8 +142,8 @@ and delete `parse_vuln_rows`. Note `serde_json::from_value(v.clone())` — `fetc
 **Files:**
 - Modify: `src/defender.rs` (`fetch_delta` info log), `src/sync.rs` (`build_payload` warn)
 
-- [ ] **Step 1: Remove the raw-row log** — in `fetch_delta`, delete the `top_5_rows = ?rows.iter().take(5).collect::<Vec<_>>(),` argument from the `info!` (keep `total_rows`).
-- [ ] **Step 2: Stop logging the raw exploitability value** — in `build_payload`, change:
+- [x] **Step 1: Remove the raw-row log** — in `fetch_delta`, delete the `top_5_rows = ?rows.iter().take(5).collect::<Vec<_>>(),` argument from the `info!` (keep `total_rows`).
+- [x] **Step 2: Stop logging the raw exploitability value** — in `build_payload`, change:
 
 ```rust
 warn!("unknown exploitabilityLevel value observed {:?} (counter incremented; raw value not logged)", row.exploitability_level);
@@ -155,8 +155,8 @@ to:
 warn!("unknown exploitabilityLevel value observed (counter incremented; raw value not logged)");
 ```
 
-- [ ] **Step 3: Verify** — `cargo test` green, `cargo clippy --all-targets` clean (the message no longer contradicts itself; SPEC §10.3 satisfied).
-- [ ] **Step 4: Commit** — `git commit -am "fix: honour §10.3 log hygiene (no raw delta rows, no raw exploitability value)"`.
+- [x] **Step 3: Verify** — `cargo test` green, `cargo clippy --all-targets` clean (the message no longer contradicts itself; SPEC §10.3 satisfied).
+- [x] **Step 4: Commit** — `git commit -am "fix: honour §10.3 log hygiene (no raw delta rows, no raw exploitability value)"`.
 
 ---
 
@@ -169,7 +169,7 @@ warn!("unknown exploitabilityLevel value observed (counter incremented; raw valu
 **Interfaces:**
 - Produces: `pub struct Watermark { pub occ: Occurrence, pub tuple: EventTuple }`.
 
-- [ ] **Step 1: Update the failing test helper** — in state.rs tests, `wm` becomes:
+- [x] **Step 1: Update the failing test helper** — in state.rs tests, `wm` becomes:
 
 ```rust
 fn wm(key: &str, machine: &str, h: u32) -> Watermark {
@@ -182,8 +182,8 @@ fn wm(key: &str, machine: &str, h: u32) -> Watermark {
 
 (the existing `cursor_commit_and_watermarks_atomic` test compiles only after the struct change — that is the red step).
 
-- [ ] **Step 2: Run tests — verify compile failure** — `cargo test` → fails to compile (`Watermark` fields changed).
-- [ ] **Step 3: Implement** — in state.rs:
+- [x] **Step 2: Run tests — verify compile failure** — `cargo test` → fails to compile (`Watermark` fields changed).
+- [x] **Step 3: Implement** — in state.rs:
 
 ```rust
 pub struct Watermark {
@@ -194,8 +194,8 @@ pub struct Watermark {
 
 In `commit_delta`, replace the `w.key, w.machine_id, w.vendor, w.name, w.version, w.cve` params with `w.occ.key(), w.occ.machine_id, w.occ.vendor, w.occ.name, w.occ.version, w.occ.cve`. In sync.rs `delta_phase`, replace the 7-field watermark literal with `watermarks.push(Watermark { occ: occ.clone(), tuple: rev.tuple.clone() });`.
 
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` green.
-- [ ] **Step 5: Commit** — `cargo fmt` then `git commit -am "refactor: Watermark holds Occurrence instead of six flat fields"`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` green.
+- [x] **Step 5: Commit** — `cargo fmt` then `git commit -am "refactor: Watermark holds Occurrence instead of six flat fields"`.
 
 ---
 
@@ -205,9 +205,9 @@ In `commit_delta`, replace the `w.key, w.machine_id, w.vendor, w.name, w.version
 - Modify: `src/sync.rs` (`build_description`)
 - Test: `src/sync.rs` tests (existing description tests must pass unchanged — output identical)
 
-- [ ] **Step 1: Implement** — delete the private `line` closure and replace each `line(label, value)` call with `domain::desc_line(&mut s, label, value.as_deref())`. The values built via `format!` (Device/Software/CVE lines) keep their `Some(format!(...))` construction; `Source` becomes `Some("Microsoft Defender XDR".into())` as today. Keep the `path_text` closure (joins `Vec<String>` — `desc_line` takes a single `Option<&str>`).
-- [ ] **Step 2: Verify** — `cargo test description` → the three existing description tests (`description_includes_raw_evidence_and_links_cve`, `description_omits_absent_evidence_and_links`) pass with byte-identical output. Full `cargo test` green.
-- [ ] **Step 3: Commit** — `cargo fmt` then `git commit -am "refactor: build_description reuses domain::desc_line"`.
+- [x] **Step 1: Implement** — delete the private `line` closure and replace each `line(label, value)` call with `domain::desc_line(&mut s, label, value.as_deref())`. The values built via `format!` (Device/Software/CVE lines) keep their `Some(format!(...))` construction; `Source` becomes `Some("Microsoft Defender XDR".into())` as today. Keep the `path_text` closure (joins `Vec<String>` — `desc_line` takes a single `Option<&str>`).
+- [x] **Step 2: Verify** — `cargo test description` → the three existing description tests (`description_includes_raw_evidence_and_links_cve`, `description_omits_absent_evidence_and_links`) pass with byte-identical output. Full `cargo test` green.
+- [x] **Step 3: Commit** — `cargo fmt` then `git commit -am "refactor: build_description reuses domain::desc_line"`.
 
 ---
 
@@ -219,7 +219,7 @@ In `commit_delta`, replace the `w.key, w.machine_id, w.vendor, w.name, w.version
 **Interfaces:**
 - Produces: `async fn ensure_named(&self, label: &str, path: &str, name: &str) -> Result<i64>`.
 
-- [ ] **Step 1: Implement** — add the helper:
+- [x] **Step 1: Implement** — add the helper:
 
 ```rust
 /// Reference entities (product type / test type / environment) are matched by
@@ -243,7 +243,7 @@ async fn ensure_named(&self, label: &str, path: &str, name: &str) -> Result<i64>
 }
 ```
 
-- [ ] **Step 2: Replace the three call sites** in `App::start`:
+- [x] **Step 2: Replace the three call sites** in `App::start`:
 
 ```rust
 let product_type_id = self.ensure_named("product type", "product_types/", &cfg.product_type_name).await?;
@@ -253,8 +253,8 @@ let environment_id = self.ensure_named("environment", "development_environments/
 
 Delete the three closure blocks (the `pt_name`/`tt_name`/`env_name` locals go away). `cfg` is moved into `App` at the end — keep the borrows of `cfg.field` before the move (same as today).
 
-- [ ] **Step 3: Verify** — `cargo test` green, `cargo clippy --all-targets` clean.
-- [ ] **Step 4: Commit** — `cargo fmt` then `git commit -am "refactor: one ensure_named helper replaces three identical lookup_or_create closures"`.
+- [x] **Step 3: Verify** — `cargo test` green, `cargo clippy --all-targets` clean.
+- [x] **Step 4: Commit** — `cargo fmt` then `git commit -am "refactor: one ensure_named helper replaces three identical lookup_or_create closures"`.
 
 ---
 
@@ -267,9 +267,9 @@ Delete the three closure blocks (the `pt_name`/`tt_name`/`env_name` locals go aw
 **Interfaces:**
 - Produces: `DefenderClient::new(http: Client, cfg: &Config) -> Self` and `DojoClient::new(http: Client, cfg: &Config) -> Self`.
 
-- [ ] **Step 1: Implement DefenderClient::new** — replace the 10-arg constructor body to read from `cfg`: `api` = `cfg.defender_api_url.clone()`, `token_url` = format with `cfg.defender_tenant_id`, `client_id` = `cfg.defender_client_id.clone()`, `secret` = `cfg.defender_client_secret.clone()`, `scope` = `cfg.defender_scope.clone()`, `max_attempts` = `cfg.http_max_attempts`, `max_pages` = `cfg.max_pages`, `machine_page_size` = `cfg.machine_page_size`, `vuln_page_size` = `cfg.vuln_page_size`. Drop the `#[allow(clippy::too_many_arguments)]`.
-- [ ] **Step 2: Implement DojoClient::new** — `base` = `cfg.dd_url.clone()`, `token` = `cfg.dd_api_token.clone()`, `max_attempts` = `cfg.http_max_attempts`, `max_pages` = `cfg.max_pages`.
-- [ ] **Step 3: Update call sites** — in `App::start`:
+- [x] **Step 1: Implement DefenderClient::new** — replace the 10-arg constructor body to read from `cfg`: `api` = `cfg.defender_api_url.clone()`, `token_url` = format with `cfg.defender_tenant_id`, `client_id` = `cfg.defender_client_id.clone()`, `secret` = `cfg.defender_client_secret.clone()`, `scope` = `cfg.defender_scope.clone()`, `max_attempts` = `cfg.http_max_attempts`, `max_pages` = `cfg.max_pages`, `machine_page_size` = `cfg.machine_page_size`, `vuln_page_size` = `cfg.vuln_page_size`. Drop the `#[allow(clippy::too_many_arguments)]`.
+- [x] **Step 2: Implement DojoClient::new** — `base` = `cfg.dd_url.clone()`, `token` = `cfg.dd_api_token.clone()`, `max_attempts` = `cfg.http_max_attempts`, `max_pages` = `cfg.max_pages`.
+- [x] **Step 3: Update call sites** — in `App::start`:
 
 ```rust
 let defender = DefenderClient::new(http.clone(), &cfg);
@@ -277,7 +277,7 @@ let defender = DefenderClient::new(http.clone(), &cfg);
 let dojo = defectdojo::DojoClient::new(http, &cfg);
 ```
 
-- [ ] **Step 4: Update the mock test** — replace the manual `DojoClient::new(reqwest::Client::new(), base, SecretString::new("token".into()), 1, 10)` with a `Config` built from a map:
+- [x] **Step 4: Update the mock test** — replace the manual `DojoClient::new(reqwest::Client::new(), base, SecretString::new("token".into()), 1, 10)` with a `Config` built from a map:
 
 ```rust
 use crate::config::Config;
@@ -292,8 +292,8 @@ let cfg = Config::from_map(&vars).unwrap();
 let client = DojoClient::new(reqwest::Client::new(), &cfg);
 ```
 
-- [ ] **Step 5: Verify** — `cargo test` green, `cargo clippy --all-targets` clean.
-- [ ] **Step 6: Commit** — `cargo fmt` then `git commit -am "refactor: client constructors take &Config (drops 10-arg DefenderClient::new)"`.
+- [x] **Step 5: Verify** — `cargo test` green, `cargo clippy --all-targets` clean.
+- [x] **Step 6: Commit** — `cargo fmt` then `git commit -am "refactor: client constructors take &Config (drops 10-arg DefenderClient::new)"`.
 
 ---
 
@@ -308,7 +308,7 @@ let client = DojoClient::new(reqwest::Client::new(), &cfg);
   - `pub fn finding_upsert_many(&self, entries: &[(String, Occurrence, Option<i64>)]) -> Result<()>` — one transaction, `ON CONFLICT ... finding_id = COALESCE(?7, finding_mapping.finding_id)` (identical to `finding_upsert` semantics).
   - `struct PendingFindings { entries: Vec<(String, Occurrence, Option<i64>)> }` with `fn push(&mut self, key: String, occ: &Occurrence, id: Option<i64>)`, `fn is_full(&self) -> bool` (len ≥ 256), `fn flush(&mut self, state: &State) -> Result<()>` (no-op when empty). Used by Task 9.
 
-- [ ] **Step 1: Write the failing test** (state.rs)
+- [x] **Step 1: Write the failing test** (state.rs)
 
 ```rust
 #[test]
@@ -326,10 +326,10 @@ fn batched_upsert_many_preserves_coalesce_semantics() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails** — `cargo test batched_upsert_many` → FAIL (method not found).
-- [ ] **Step 3: Implement** — `finding_upsert_many` as one transaction (copy the `finding_upsert` SQL, parametrized per entry, `updated_at = rfc3339_utc(Utc::now())` per entry). Add `PendingFindings` in sync.rs (near the other small structs) with the methods above; `flush` calls `state.finding_upsert_many(&self.entries)`.
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` green.
-- [ ] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: batched eager finding writes (one transaction per flush, §6.6 preserved)"`.
+- [x] **Step 2: Run it to verify it fails** — `cargo test batched_upsert_many` → FAIL (method not found).
+- [x] **Step 3: Implement** — `finding_upsert_many` as one transaction (copy the `finding_upsert` SQL, parametrized per entry, `updated_at = rfc3339_utc(Utc::now())` per entry). Add `PendingFindings` in sync.rs (near the other small structs) with the methods above; `flush` calls `state.finding_upsert_many(&self.entries)`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` green.
+- [x] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: batched eager finding writes (one transaction per flush, §6.6 preserved)"`.
 
 ---
 
@@ -345,7 +345,7 @@ fn batched_upsert_many_preserves_coalesce_semantics() {
   - `async fn resolve_remote_batched(&self, occ: &Occurrence, cache: &FindingCache, pending: &mut PendingFindings) -> Result<Option<RemoteFinding>>` (same logic; `finding_upsert` calls become `pending.push(key.clone(), occ, id)`).
   - Baseline behavior: `Status::New`, `event_ts=None`, `tuple=None` (no stale check, no Dedup); `Mitigated | FixedAbsent | Dedup` outcomes are unreachable no-op arms in baseline.
 
-- [ ] **Step 1: Write the failing tests** — a scripted mock Dojo + `test_app` helper. In sync.rs tests:
+- [x] **Step 1: Write the failing tests** — a scripted mock Dojo + `test_app` helper. In sync.rs tests:
 
 ```rust
 /// Scripted mock: responds in order to each accepted connection.
@@ -402,9 +402,9 @@ fn test_app(dojo_base: &url::Url) -> App {
 
 > Note: `App.state` is `pub`, so tests use `app.state` directly — no second handle and no `Clone` needed until Task 12.
 
-- [ ] **Step 2: Run — verify the new tests fail** — `cargo test apply_occurrence` → FAIL (function not found).
+- [x] **Step 2: Run — verify the new tests fail** — `cargo test apply_occurrence` → FAIL (function not found).
 
-- [ ] **Step 3: Implement** — rename `apply_event` → `apply_occurrence` with the new signature. Body changes:
+- [x] **Step 3: Implement** — rename `apply_event` → `apply_occurrence` with the new signature. Body changes:
 
 ```rust
 let stored = self.state.finding_get(&occ.key())?;
@@ -444,7 +444,7 @@ Ok(s)
 
 Delete `resolve_remote_finding`. In `delta_phase`, replace the `apply_event(...)` call with `apply_occurrence(row, &occ, rev.status, Some(rev.tuple.0), Some(&rev.tuple), &machine, &mut caches, &mut pending).await?` (create `pending` before the loop, `pending.flush(&self.state)?` before `commit_delta`). Fix the `test_app` helper per the note.
 
-- [ ] **Step 4: Add the outcome tests** (using `test_app` + `spawn_scripted_dojo`):
+- [x] **Step 4: Add the outcome tests** (using `test_app` + `spawn_scripted_dojo`):
 
 ```rust
 #[tokio::test]
@@ -495,8 +495,8 @@ async fn apply_occurrence_dedups_stale_without_http() {
 
 (seed `last_event` via `app.state.commit_delta(None, Utc::now(), &[Watermark { occ: occ.clone(), tuple: (ts + chrono::Duration::seconds(1), "ev0".into(), "New".into()) }])` before calling `apply_occurrence`, so the event tuple is stale.)
 
-- [ ] **Step 5: Run tests to verify pass** — `cargo test` green (baseline now goes through the cache path; existing tests unaffected).
-- [ ] **Step 6: Commit** — `cargo fmt` then `git commit -am "perf: baseline adopts batched FindingCache via unified apply_occurrence (drops per-row lookups)"`.
+- [x] **Step 5: Run tests to verify pass** — `cargo test` green (baseline now goes through the cache path; existing tests unaffected).
+- [x] **Step 6: Commit** — `cargo fmt` then `git commit -am "perf: baseline adopts batched FindingCache via unified apply_occurrence (drops per-row lookups)"`.
 
 ---
 
@@ -509,7 +509,7 @@ async fn apply_occurrence_dedups_stale_without_http() {
 **Interfaces:**
 - Produces: `pub fn machine_all(&self) -> Result<Vec<MachineMapping>>`; in sync.rs, `fn resolve_machine(&self, device_id: &str, inventory: &HashSet<String>, mappings: &HashMap<String, MachineMapping>) -> MachineResolution` (no longer `Result`, no DB access); `baseline_phase`/`delta_phase` gain `mappings: &HashMap<String, MachineMapping>`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -526,8 +526,8 @@ fn machine_all_returns_all_mappings() {
 }
 ```
 
-- [ ] **Step 2: Run to verify it fails** — `cargo test machine_all` → FAIL.
-- [ ] **Step 3: Implement** — `machine_all` (same column list + `row_to_machine` as `machine_get`, no WHERE). In `phases()`, after the assets phase succeeds:
+- [x] **Step 2: Run to verify it fails** — `cargo test machine_all` → FAIL.
+- [x] **Step 3: Implement** — `machine_all` (same column list + `row_to_machine` as `machine_get`, no WHERE). In `phases()`, after the assets phase succeeds:
 
 ```rust
 let mappings: HashMap<String, MachineMapping> = self.state.machine_all()?.into_iter()
@@ -545,8 +545,8 @@ fn resolve_machine(&self, device_id: &str, inventory: &HashSet<String>, mappings
 
 (update call sites: no `?` needed anymore).
 
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` green.
-- [ ] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: load machine mappings once per run instead of per event"`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` green.
+- [x] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: load machine mappings once per run instead of per event"`.
 
 ---
 
@@ -555,7 +555,7 @@ fn resolve_machine(&self, device_id: &str, inventory: &HashSet<String>, mappings
 **Files:**
 - Modify: `src/state.rs` (`init`, `open`)
 
-- [ ] **Step 1: Implement** — in `init`, after `busy_timeout`:
+- [x] **Step 1: Implement** — in `init`, after `busy_timeout`:
 
 ```rust
 conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -586,8 +586,8 @@ fn chmod_0600(p: &std::path::Path) {
 }
 ```
 
-- [ ] **Step 2: Verify** — `cargo test` green (WAL pragma is not asserted by tests; verified in the staging run via `sqlite3 defender_dojo_sync.sqlite "PRAGMA synchronous;"` → expect `1`).
-- [ ] **Step 3: Commit** — `cargo fmt` then `git commit -am "perf+fix: synchronous=NORMAL in WAL; chmod -wal/-shm siblings to 0600"`.
+- [x] **Step 2: Verify** — `cargo test` green (WAL pragma is not asserted by tests; verified in the staging run via `sqlite3 defender_dojo_sync.sqlite "PRAGMA synchronous;"` → expect `1`).
+- [x] **Step 3: Commit** — `cargo fmt` then `git commit -am "perf+fix: synchronous=NORMAL in WAL; chmod -wal/-shm siblings to 0600"`.
 
 ---
 
@@ -596,14 +596,14 @@ fn chmod_0600(p: &std::path::Path) {
 **Files:**
 - Modify: `src/state.rs` (`State`), `src/defectdojo.rs` (`DojoClient`), `src/defender.rs` (`DefenderClient`), `src/sync.rs` (`App`), `src/defender.rs` (`Machine: Clone`)
 
-- [ ] **Step 1: Implement** —
+- [x] **Step 1: Implement** —
   - `State { conn: Arc<Mutex<Connection>> }`, `#[derive(Clone)]`; `init` wraps `Arc::new(conn)`. All existing `.lock().expect(...)` call sites keep compiling via `Arc` deref.
   - `DojoClient { locations_v3: Arc<AtomicBool> }`, `#[derive(Clone)]`; constructor stores `Arc::new(AtomicBool::new(false))`.
   - `DefenderClient { cache: Arc<Mutex<Option<CachedToken>>> }`, `#[derive(Clone)]`; constructor stores `Arc::new(Mutex::new(None))`. The `*self.cache.lock().await = None` in `get_json` still works via deref.
   - `Machine`: add `Clone` to the derive list.
   - `App`: `#[derive(Clone)]`.
-- [ ] **Step 2: Verify** — `cargo test` green, `cargo clippy --all-targets` clean. Update `test_app` in sync.rs tests to actually `state.clone()` (it now works).
-- [ ] **Step 3: Commit** — `cargo fmt` then `git commit -am "refactor: App/State/clients are cheaply cloneable (Arc-shared internals) for parallelism"`.
+- [x] **Step 2: Verify** — `cargo test` green, `cargo clippy --all-targets` clean. Update `test_app` in sync.rs tests to actually `state.clone()` (it now works).
+- [x] **Step 3: Commit** — `cargo fmt` then `git commit -am "refactor: App/State/clients are cheaply cloneable (Arc-shared internals) for parallelism"`.
 
 ---
 
@@ -616,7 +616,7 @@ fn chmod_0600(p: &std::path::Path) {
 **Interfaces:**
 - Produces: `fn partition_resolved_events(resolved: Vec<ResolvedEvent>, rows: &[VulnRow]) -> Result<Vec<(String, Vec<ResolvedEvent>)>>` — groups by lowercased machine id (from `rows[rev.event_index].occurrence()`), deterministic order (sort groups by machine id), per-group order preserved. `const CONCURRENCY: usize = 8;`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```rust
 #[test]
@@ -640,8 +640,8 @@ fn partition_groups_events_by_machine_preserving_order() {
 }
 ```
 
-- [ ] **Step 2: Run to verify it fails** — `cargo test partition_groups` → FAIL.
-- [ ] **Step 3: Implement** — Cargo.toml: `tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }`. Add the helper + `CONCURRENCY`. Rewrite the three phases:
+- [x] **Step 2: Run to verify it fails** — `cargo test partition_groups` → FAIL.
+- [x] **Step 3: Implement** — Cargo.toml: `tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }`. Add the helper + `CONCURRENCY`. Rewrite the three phases:
 
 **assets_phase** — keep the pure counting/filter loop; collect eligible machines; spawn:
 
@@ -674,8 +674,8 @@ if let Some(e) = first_err { return Err(e); }
 
 **delta_phase** — `partition_resolved_events(resolved, &rows)`; `Arc<Vec<VulnRow>>`; per task: local caches/pending, iterate its events in order, push watermarks, track local `max_ts`; flush; return `(DeltaSummary, Vec<Watermark>, Option<DateTime<Utc>>)`. After join: merge summaries, concat + sort watermarks by tuple, fold max_ts, then `commit_delta` as today. `DeltaSummary` gets `#[derive(Default, Clone, Copy)]` + `fn merge`. The `invalid` counter is set before splitting (unchanged).
 
-- [ ] **Step 4: Run tests to verify pass** — `cargo test` green; `cargo clippy --all-targets` clean.
-- [ ] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: process machines concurrently in all phases (JoinSet + semaphore, cap 8)"`.
+- [x] **Step 4: Run tests to verify pass** — `cargo test` green; `cargo clippy --all-targets` clean.
+- [x] **Step 5: Commit** — `cargo fmt` then `git commit -am "perf: process machines concurrently in all phases (JoinSet + semaphore, cap 8)"`.
 
 ---
 
@@ -684,17 +684,17 @@ if let Some(e) = first_err { return Err(e); }
 **Files:**
 - Modify: `src/sync.rs` (three summary `info!` lines), `SPEC.md` (§10.2 examples)
 
-- [ ] **Step 1: Implement** — in `phases()`/`delta_guarded`, capture `let t0 = std::time::Instant::now();` at each phase start and append `duration_ms = t0.elapsed().as_millis()` to the three `run summary:` `info!` lines (assets, baseline, delta, and the failed-phase error lines get `duration_ms` too where the timer is in scope).
-- [ ] **Step 2: Update SPEC §10.2** — append `duration_ms=...` to the three example summary lines and add one sentence: "Every summary carries an additive `duration_ms` field (elapsed wall time of the phase)." This is an additive, non-normative-field change.
-- [ ] **Step 3: Verify** — `cargo test` green (no test asserts summary text; the oracle-format line keeps all existing fields).
-- [ ] **Step 4: Commit** — `git commit -am "feat: phase duration in run summaries; SPEC §10.2 examples updated (additive)"` (add SPEC.md explicitly).
+- [x] **Step 1: Implement** — in `phases()`/`delta_guarded`, capture `let t0 = std::time::Instant::now();` at each phase start and append `duration_ms = t0.elapsed().as_millis()` to the three `run summary:` `info!` lines (assets, baseline, delta, and the failed-phase error lines get `duration_ms` too where the timer is in scope).
+- [x] **Step 2: Update SPEC §10.2** — append `duration_ms=...` to the three example summary lines and add one sentence: "Every summary carries an additive `duration_ms` field (elapsed wall time of the phase)." This is an additive, non-normative-field change.
+- [x] **Step 3: Verify** — `cargo test` green (no test asserts summary text; the oracle-format line keeps all existing fields).
+- [x] **Step 4: Commit** — `git commit -am "feat: phase duration in run summaries; SPEC §10.2 examples updated (additive)"` (add SPEC.md explicitly).
 
 ---
 
 ### Task 15: Full verification
 
-- [ ] **Step 1: Test suite** — `cargo test` → all pass (expect ~62).
-- [ ] **Step 2: Lints + format** — `cargo clippy --all-targets` clean; `cargo fmt --check` clean.
-- [ ] **Step 3: Confirm constraints** — `git diff --stat` touches only the expected files (no DDL in any migration, no new dependency besides tokio `sync`); grep the diff for `top_5_rows` / raw `{:?}` of `exploitability_level` to confirm Task 3 landed.
-- [ ] **Step 4: Benchmark instructions** — staging run: fresh DB, `SYNC_INTERVAL_SECONDS=0`, against the staging DefectDojo holding prior dds data → expect a reconcile-heavy run (Refresh, no duplicate creates). Then delete findings for a handful of machines' tests and re-run to exercise the Create path. Record per-phase `duration_ms` and total wall time vs the ~8h bootstrap.
-- [ ] **Step 5: Final commit if anything remains** — any stragglers (fmt only) in one `chore:` commit.
+- [x] **Step 1: Test suite** — `cargo test` → all pass (expect ~62).
+- [x] **Step 2: Lints + format** — `cargo clippy --all-targets` clean; `cargo fmt --check` clean.
+- [x] **Step 3: Confirm constraints** — `git diff --stat` touches only the expected files (no DDL in any migration, no new dependency besides tokio `sync`); grep the diff for `top_5_rows` / raw `{:?}` of `exploitability_level` to confirm Task 3 landed.
+- [x] **Step 4: Benchmark instructions** — staging run: fresh DB, `SYNC_INTERVAL_SECONDS=0`, against the staging DefectDojo holding prior dds data → expect a reconcile-heavy run (Refresh, no duplicate creates). Then delete findings for a handful of machines' tests and re-run to exercise the Create path. Record per-phase `duration_ms` and total wall time vs the ~8h bootstrap.
+- [x] **Step 5: Final commit if anything remains** — any stragglers (fmt only) in one `chore:` commit.
