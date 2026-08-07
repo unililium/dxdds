@@ -674,12 +674,7 @@ impl App {
                 .await?;
             if outcome != EventOutcome::Dedup {
                 watermarks.push(Watermark {
-                    key: occ.key(),
-                    machine_id: occ.machine_id.clone(),
-                    vendor: occ.vendor.clone(),
-                    name: occ.name.clone(),
-                    version: occ.version.clone(),
-                    cve: occ.cve.clone(),
+                    occ: occ.clone(),
                     tuple: rev.tuple.clone(),
                 });
             }

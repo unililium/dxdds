@@ -115,12 +115,7 @@ pub struct FindingMapping {
 
 #[derive(Debug, Clone)]
 pub struct Watermark {
-    pub key: String,
-    pub machine_id: String,
-    pub vendor: Option<String>,
-    pub name: Option<String>,
-    pub version: Option<String>,
-    pub cve: Option<String>,
+    pub occ: Occurrence,
     pub tuple: EventTuple,
 }
 
@@ -240,12 +235,12 @@ impl State {
                     last_event_status = ?9,
                     updated_at = ?10",
                 params![
-                    w.key,
-                    w.machine_id,
-                    w.vendor,
-                    w.name,
-                    w.version,
-                    w.cve,
+                    w.occ.key(),
+                    w.occ.machine_id,
+                    w.occ.vendor,
+                    w.occ.name,
+                    w.occ.version,
+                    w.occ.cve,
                     rfc3339_utc(w.tuple.0),
                     w.tuple.1,
                     w.tuple.2,
@@ -465,12 +460,13 @@ mod tests {
 
     fn wm(key: &str, machine: &str, h: u32) -> Watermark {
         Watermark {
-            key: key.into(),
-            machine_id: machine.into(),
-            vendor: None,
-            name: Some("openssl".into()),
-            version: None,
-            cve: None,
+            occ: Occurrence {
+                machine_id: machine.into(),
+                vendor: None,
+                name: Some("openssl".into()),
+                version: None,
+                cve: None,
+            },
             tuple: (ts(h), format!("ev-{h}"), "New".into()),
         }
     }
