@@ -133,15 +133,22 @@ impl App {
 
         // Reference entities don't reliably honour the server-side `name` filter
         // (DRF ignores unknown filter params), so match the name client-side.
-        let product_type_id = self
-            .ensure_named("product type", "product_types/", &cfg.product_type_name)
+        let product_type_id = ensure_named(
+            &dojo,
+            "product type",
+            "product_types/",
+            &cfg.product_type_name,
+        )
+        .await?;
+        let test_type_id = ensure_named(&dojo, "test type", "test_types/", &cfg.test_type_name)
             .await?;
-        let test_type_id = self
-            .ensure_named("test type", "test_types/", &cfg.test_type_name)
-            .await?;
-        let environment_id = self
-            .ensure_named("environment", "development_environments/", &cfg.environment_name)
-            .await?;
+        let environment_id = ensure_named(
+            &dojo,
+            "environment",
+            "development_environments/",
+            &cfg.environment_name,
+        )
+        .await?;
 
         Ok(App {
             cfg,
@@ -172,6 +179,30 @@ impl App {
                 },
             )
             .await
+    }
+
+    /// Reference entities (product type / test type / environment) are matched
+    /// by name client-side because DRF ignores unknown filter params (§3.2).
+    async fn ensure_named(
+        dojo: &DojoClient,
+        label: &str,
+        path: &str,
+        name: &str,
+    ) -> Result<i64> {
+        let n = name.to_string();
+        dojo.lookup_or_create(
+            label,
+            path,
+            &[("name", n.clone())],
+            &json!({ "name": n.clone() }),
+            move |v| {
+                v.get("name")
+                    .and_then(Value::as_str)
+                    .map(|s| s == n)
+                    .unwrap_or(false)
+            },
+        )
+        .await
     }
 
     pub async fn run_once(&self, mode: &str) -> Result<()> {
