@@ -1091,17 +1091,6 @@ fn build_description(
     last_seen: Option<DateTime<Utc>>,
 ) -> String {
     let mut s = String::new();
-    let mut line = |label: &str, value: Option<String>| {
-        if let Some(v) = value {
-            let v = v.trim();
-            if !v.is_empty() {
-                s.push_str(label);
-                s.push_str(": ");
-                s.push_str(v);
-                s.push('\n');
-            }
-        }
-    };
     let path_text = |paths: Option<&Vec<String>>| {
         let values = paths
             .into_iter()
@@ -1111,47 +1100,45 @@ fn build_description(
             .collect::<Vec<_>>();
         (!values.is_empty()).then(|| values.join(", "))
     };
-    line("Source", Some("Microsoft Defender XDR".into()));
-    line("OccurrenceKey", Some(occ.key()));
-    line(
+    domain::desc_line(&mut s, "Source", Some("Microsoft Defender XDR"));
+    domain::desc_line(&mut s, "OccurrenceKey", Some(&occ.key()));
+    domain::desc_line(
+        &mut s,
         "Device",
-        Some(format!(
+        Some(&format!(
             "[{device}](https://security.microsoft.com/machines/v2/{}/overview)",
             occ.machine_id
         )),
     );
-    line(
+    domain::desc_line(
+        &mut s,
         "Software",
-        Some(format!(
+        Some(&format!(
             "{} {} {}",
             occ.vendor.clone().unwrap_or("UNKNOWN-VENDOR".into()),
             occ.name.clone().unwrap_or("UNKNOWN-SOFTWARE".into()),
             occ.version.clone().unwrap_or("UNKNOWN-VERSION".into())
         )),
     );
-    line("CVE", Some(cve_link_text(occ.cve.as_deref())));
-    line("Disk Paths", path_text(row.disk_paths.as_ref()));
-    line("Registry Paths", path_text(row.registry_paths.as_ref()));
-    line(
-        "Severity",
-        Some(row.vulnerability_severity_level.clone().unwrap_or_default()),
-    );
-    line(
+    domain::desc_line(&mut s, "CVE", Some(&cve_link_text(occ.cve.as_deref())));
+    domain::desc_line(&mut s, "Disk Paths", path_text(row.disk_paths.as_ref()).as_deref());
+    domain::desc_line(&mut s, "Registry Paths", path_text(row.registry_paths.as_ref()).as_deref());
+    domain::desc_line(&mut s, "Severity", row.vulnerability_severity_level.as_deref());
+    domain::desc_line(
+        &mut s,
         "CVSS",
         row.cvss_score
-            .and_then(|v| v.partial_cmp(&0.0).map(|_| format!("{v}"))),
+            .and_then(|v| v.partial_cmp(&0.0).map(|_| format!("{v}")))
+            .as_deref(),
     );
-    line("Exploitability", row.exploitability_level.clone());
-    line(
-        "Exploit Available",
-        row.is_exploit_available.map(|b| b.to_string()),
-    );
-    line("First Seen", first_seen.map(domain::rfc3339_utc));
-    line("Last Seen", last_seen.map(domain::rfc3339_utc));
-    line("RBAC Group", row.rbac_group());
-    line("End of Support Status", row.end_of_support_status.clone());
-    line("End of Support Date", row.end_of_support_date.clone());
-    line("CVE Mitigation Status", row.cve_mitigation_status.clone());
+    domain::desc_line(&mut s, "Exploitability", row.exploitability_level.as_deref());
+    domain::desc_line(&mut s, "Exploit Available", row.is_exploit_available.map(|b| b.to_string()).as_deref());
+    domain::desc_line(&mut s, "First Seen", first_seen.map(domain::rfc3339_utc).as_deref());
+    domain::desc_line(&mut s, "Last Seen", last_seen.map(domain::rfc3339_utc).as_deref());
+    domain::desc_line(&mut s, "RBAC Group", row.rbac_group().as_deref());
+    domain::desc_line(&mut s, "End of Support Status", row.end_of_support_status.as_deref());
+    domain::desc_line(&mut s, "End of Support Date", row.end_of_support_date.as_deref());
+    domain::desc_line(&mut s, "CVE Mitigation Status", row.cve_mitigation_status.as_deref());
     s.push_str("*--dxdds <3*\n");
     s
 }
