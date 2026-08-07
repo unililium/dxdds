@@ -133,50 +133,14 @@ impl App {
 
         // Reference entities don't reliably honour the server-side `name` filter
         // (DRF ignores unknown filter params), so match the name client-side.
-        let pt_name = cfg.product_type_name.clone();
-        let product_type_id = dojo
-            .lookup_or_create(
-                "product type",
-                "product_types/",
-                &[("name", pt_name.clone())],
-                &json!({ "name": pt_name.clone() }),
-                move |v| {
-                    v.get("name")
-                        .and_then(Value::as_str)
-                        .map(|s| s == pt_name)
-                        .unwrap_or(false)
-                },
-            )
+        let product_type_id = self
+            .ensure_named("product type", "product_types/", &cfg.product_type_name)
             .await?;
-        let tt_name = cfg.test_type_name.clone();
-        let test_type_id = dojo
-            .lookup_or_create(
-                "test type",
-                "test_types/",
-                &[("name", tt_name.clone())],
-                &json!({ "name": tt_name.clone() }),
-                move |v| {
-                    v.get("name")
-                        .and_then(Value::as_str)
-                        .map(|s| s == tt_name)
-                        .unwrap_or(false)
-                },
-            )
+        let test_type_id = self
+            .ensure_named("test type", "test_types/", &cfg.test_type_name)
             .await?;
-        let env_name = cfg.environment_name.clone();
-        let environment_id = dojo
-            .lookup_or_create(
-                "environment",
-                "development_environments/",
-                &[("name", env_name.clone())],
-                &json!({ "name": env_name.clone() }),
-                move |v| {
-                    v.get("name")
-                        .and_then(Value::as_str)
-                        .map(|s| s == env_name)
-                        .unwrap_or(false)
-                },
-            )
+        let environment_id = self
+            .ensure_named("environment", "development_environments/", &cfg.environment_name)
             .await?;
 
         Ok(App {
@@ -188,6 +152,26 @@ impl App {
             test_type_id,
             environment_id,
         })
+    }
+
+    /// Reference entities (product type / test type / environment) are matched
+    /// by name client-side because DRF ignores unknown filter params (§3.2).
+    async fn ensure_named(&self, label: &str, path: &str, name: &str) -> Result<i64> {
+        let n = name.to_string();
+        self.dojo
+            .lookup_or_create(
+                label,
+                path,
+                &[("name", n.clone())],
+                &json!({ "name": n.clone() }),
+                move |v| {
+                    v.get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| s == n)
+                        .unwrap_or(false)
+                },
+            )
+            .await
     }
 
     pub async fn run_once(&self, mode: &str) -> Result<()> {
