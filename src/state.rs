@@ -138,6 +138,10 @@ fn parse_opt(s: Option<String>) -> Result<Option<DateTime<Utc>>> {
 impl State {
     pub fn open(path: &Path) -> Result<State> {
         let conn = Connection::open(path)?;
+        let s = Self::init(conn)?;
+        // WAL/SHM siblings are created by the first write (migrations); chmod
+        // them only now, when they exist, so a fresh DB's -wal/-shm do not sit
+        // at umask permissions until the next run.
         #[cfg(unix)]
         {
             chmod_0600(path);
@@ -150,7 +154,7 @@ impl State {
                 }
             }
         }
-        Self::init(conn)
+        Ok(s)
     }
 
     #[allow(dead_code)]

@@ -391,6 +391,8 @@ impl DefenderClient {
 /// Parse one page's items into `T`, reporting the global row index (start +
 /// page offset) in error messages. Parsing per page drops the intermediate
 /// `Value`s page by page instead of holding every page's raw JSON at once.
+/// The serde detail is deliberately omitted: it can echo row values (e.g. a
+/// wrong-typed `diskPaths`) into logs, violating §10.3.
 fn parse_rows<T: serde::de::DeserializeOwned>(
     rows: &[Value],
     start: usize,
@@ -399,8 +401,11 @@ fn parse_rows<T: serde::de::DeserializeOwned>(
     rows.iter()
         .enumerate()
         .map(|(i, v)| {
-            serde_json::from_value(v.clone()).map_err(|e| {
-                SyncError::Defender(format!("{row_word} row {}: {e}", start + i))
+            serde_json::from_value::<T>(v.clone()).map_err(|_| {
+                SyncError::Defender(format!(
+                    "{row_word} row {}: schema mismatch (details omitted for log hygiene)",
+                    start + i
+                ))
             })
         })
         .collect()
