@@ -245,18 +245,21 @@ impl App {
         let bootstrap = cursor.is_none() && self.cfg.run_baseline;
         let bootstrap_started_at = if bootstrap { Some(Utc::now()) } else { None };
 
+        let assets_t0 = std::time::Instant::now();
         let inventory = match self.assets_phase(_run_id).await {
             Ok((s, inventory)) => {
                 info!(
-                    "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true",
-                    s.seen, s.excluded, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated
+                    "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true duration_ms={}",
+                    s.seen, s.excluded, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated,
+                    assets_t0.elapsed().as_millis()
                 );
                 inventory
             }
             Err(e) => {
                 error!(
-                    "run summary: phase=assets outcome=failed error_code={}",
-                    safe_code(&e)
+                    "run summary: phase=assets outcome=failed error_code={} duration_ms={}",
+                    safe_code(&e),
+                    assets_t0.elapsed().as_millis()
                 );
                 return Err(e);
             }
@@ -272,11 +275,13 @@ impl App {
             .collect();
 
         if let Some(ts) = bootstrap_started_at {
+            let baseline_t0 = std::time::Instant::now();
             match self.baseline_phase(now, &inventory, &mappings).await {
                 Ok(s) => {
                     info!(
-                        "run summary: phase=baseline processed={} created={} refreshed={} reopened={} skipped={} failed=0",
-                        s.processed, s.created, s.refreshed, s.reopened, s.skipped
+                        "run summary: phase=baseline processed={} created={} refreshed={} reopened={} skipped={} failed=0 duration_ms={}",
+                        s.processed, s.created, s.refreshed, s.reopened, s.skipped,
+                        baseline_t0.elapsed().as_millis()
                     );
                     if s.skipped > 0 {
                         warn!(skipped = s.skipped, "baseline skipped rows for devices outside the active set or unresolvable (hashed ids at debug level)");
@@ -284,8 +289,9 @@ impl App {
                 }
                 Err(e) => {
                     error!(
-                        "run summary: phase=baseline outcome=failed error_code={}",
-                        safe_code(&e)
+                        "run summary: phase=baseline outcome=failed error_code={} duration_ms={}",
+                        safe_code(&e),
+                        baseline_t0.elapsed().as_millis()
                     );
                     return Err(e);
                 }
@@ -310,15 +316,17 @@ impl App {
         inventory: &HashSet<String>,
         mappings: &HashMap<String, MachineMapping>,
     ) -> Result<()> {
+        let delta_t0 = std::time::Instant::now();
         match self.delta_phase(now, before, inventory, mappings).await {
             Ok((s, after)) => {
                 let after_str = after
                     .map(domain::rfc3339_utc)
                     .unwrap_or_else(|| domain::rfc3339_utc(before));
                 info!(
-                    "run summary: phase=delta processed={} created={} refreshed={} reopened={} mitigated={} fixed_absent={} deduplicated={} rbac_moves={} skipped={} invalid={} failed=0 cursor_before={} cursor_after={}",
+                    "run summary: phase=delta processed={} created={} refreshed={} reopened={} mitigated={} fixed_absent={} deduplicated={} rbac_moves={} skipped={} invalid={} failed=0 cursor_before={} cursor_after={} duration_ms={}",
                     s.processed, s.created, s.refreshed, s.reopened, s.mitigated, s.fixed_absent, s.deduplicated, s.rbac_moves, s.skipped, s.invalid,
-                    domain::rfc3339_utc(before), after_str
+                    domain::rfc3339_utc(before), after_str,
+                    delta_t0.elapsed().as_millis()
                 );
                 if s.skipped > 0 || s.invalid > 0 {
                     warn!(skipped = s.skipped, invalid = s.invalid, "delta skipped rows (unresolvable devices and/or malformed events; hashed ids at debug level)");
@@ -328,8 +336,9 @@ impl App {
             Err(e) => {
                 // Failed phase: cursor unchanged (oracle 17, 56).
                 error!(
-                    "run summary: phase=delta outcome=failed cursor_before={} cursor_after={} error_code={}",
-                    domain::rfc3339_utc(before), domain::rfc3339_utc(before), safe_code(&e)
+                    "run summary: phase=delta outcome=failed cursor_before={} cursor_after={} error_code={} duration_ms={}",
+                    domain::rfc3339_utc(before), domain::rfc3339_utc(before), safe_code(&e),
+                    delta_t0.elapsed().as_millis()
                 );
                 Err(e)
             }

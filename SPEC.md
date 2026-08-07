@@ -970,12 +970,14 @@ Per-row logs may include only safe values such as hashed occurrence key, source 
 Examples:
 
 ```text
-run summary: phase=delta processed=42 created=5 refreshed=10 reopened=2 mitigated=3 fixed_absent=1 deduplicated=21 invalid=0 failed=0 cursor_before=... cursor_after=...
-run summary: phase=assets seen=805 excluded=12 eligible=800 synced=800 renamed=2 deactivated=1 reactivated=0 failed=0 snapshot_complete=true
-run summary: phase=baseline processed=12000 created=9000 refreshed=3000 failed=0
+run summary: phase=delta processed=42 created=5 refreshed=10 reopened=2 mitigated=3 fixed_absent=1 deduplicated=21 invalid=0 failed=0 cursor_before=... cursor_after=... duration_ms=1834
+run summary: phase=assets seen=805 excluded=12 eligible=800 synced=800 renamed=2 deactivated=1 reactivated=0 failed=0 snapshot_complete=true duration_ms=12003
+run summary: phase=baseline processed=12000 created=9000 refreshed=3000 failed=0 duration_ms=912345
 ```
 
 A failed phase MUST also emit a summary with `outcome=failed` and unchanged cursor values.
+
+Every summary carries an additive `duration_ms` field (elapsed wall time of the phase).
 
 ## 10.3 Log hygiene
 
