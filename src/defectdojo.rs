@@ -15,6 +15,7 @@ use crate::domain::truncate_utf8;
 use crate::error::{Result, SyncError};
 use crate::http;
 
+#[derive(Clone)]
 pub struct DojoClient {
     http: Client,
     base: Url,
@@ -24,7 +25,7 @@ pub struct DojoClient {
     /// §3 V3_FEATURE_LOCATIONS mode: legacy endpoint writes are deprecated.
     /// Auto-detected on the first 403 from endpoints/; endpoint association
     /// then degrades to a no-op for the rest of the process lifetime.
-    pub locations_v3: std::sync::atomic::AtomicBool,
+    pub locations_v3: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +172,7 @@ impl DojoClient {
             token: cfg.dd_api_token.clone(),
             max_attempts: cfg.http_max_attempts,
             max_pages: cfg.max_pages,
-            locations_v3: std::sync::atomic::AtomicBool::new(false),
+            locations_v3: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

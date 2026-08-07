@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
+#[derive(Clone)]
 pub struct Config {
     pub defender_tenant_id: String,
     pub defender_client_id: String,

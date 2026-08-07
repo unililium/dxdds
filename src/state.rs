@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::domain::{rfc3339_utc, EventTuple, Occurrence};
 use crate::error::{Result, SyncError};
@@ -85,8 +85,9 @@ CREATE TABLE sync_run (
 );
 "#;
 
+#[derive(Clone)]
 pub struct State {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +163,9 @@ impl State {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        let s = State { conn: Mutex::new(conn) };
+        let s = State {
+            conn: Arc::new(Mutex::new(conn)),
+        };
         s.migrate()?;
         Ok(s)
     }

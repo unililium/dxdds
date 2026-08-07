@@ -16,6 +16,7 @@ use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, S
 use crate::error::{safe_code, Result, SyncError};
 use crate::state::{MachineMapping, State, Watermark};
 
+#[derive(Clone)]
 pub struct App {
     pub cfg: Config,
     pub state: State,

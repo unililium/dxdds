@@ -8,6 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::Url;
@@ -22,7 +23,7 @@ use crate::http;
 // Sensitive host evidence is absent from these structs. diskPaths and
 // registryPaths are deserialised for the DefectDojo description, never logged.
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Machine {
@@ -189,6 +190,7 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+#[derive(Clone)]
 pub struct DefenderClient {
     http: Client,
     api: Url,
@@ -196,7 +198,7 @@ pub struct DefenderClient {
     client_id: String,
     secret: SecretString,
     scope: String,
-    cache: Mutex<Option<CachedToken>>,
+    cache: Arc<Mutex<Option<CachedToken>>>,
     max_attempts: u32,
     max_pages: u32,
     machine_page_size: u32,
@@ -215,7 +217,7 @@ impl DefenderClient {
             client_id: cfg.defender_client_id.clone(),
             secret: cfg.defender_client_secret.clone(),
             scope: cfg.defender_scope.clone(),
-            cache: Mutex::new(None),
+            cache: Arc::new(Mutex::new(None)),
             max_attempts: cfg.http_max_attempts,
             max_pages: cfg.max_pages,
             machine_page_size: cfg.machine_page_size,
