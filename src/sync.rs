@@ -234,8 +234,17 @@ impl App {
             }
         };
 
+        // Machine mappings are final once the assets phase has run; load them
+        // once for the baseline/delta phases instead of per event.
+        let mappings: HashMap<String, MachineMapping> = self
+            .state
+            .machine_all()?
+            .into_iter()
+            .map(|mm| (mm.machine_id.to_lowercase(), mm))
+            .collect();
+
         if let Some(ts) = bootstrap_started_at {
-            match self.baseline_phase(now, &inventory).await {
+            match self.baseline_phase(now, &inventory, &mappings).await {
                 Ok(s) => {
                     info!(
                         "run summary: phase=baseline processed={} created={} refreshed={} reopened={} skipped={} failed=0",
@@ -256,13 +265,13 @@ impl App {
             // §1.4: bootstrap cursor = bootstrap_started_at - overlap, persisted before delta.
             let initial = ts - Duration::seconds(self.cfg.cursor_overlap_seconds);
             self.state.persist_initial_cursor(initial, Utc::now())?;
-            self.delta_guarded(now, initial, &inventory).await
+            self.delta_guarded(now, initial, &inventory, &mappings).await
         } else if let Some(c) = cursor {
-            self.delta_guarded(now, c, &inventory).await
+            self.delta_guarded(now, c, &inventory, &mappings).await
         } else {
             // No cursor, baseline disabled: delta starts at now - lookback (§1.4).
             let initial = now - Duration::hours(self.cfg.max_lookback_hours as i64);
-            self.delta_guarded(now, initial, &inventory).await
+            self.delta_guarded(now, initial, &inventory, &mappings).await
         }
     }
 
@@ -271,8 +280,9 @@ impl App {
         now: DateTime<Utc>,
         before: DateTime<Utc>,
         inventory: &HashSet<String>,
+        mappings: &HashMap<String, MachineMapping>,
     ) -> Result<()> {
-        match self.delta_phase(now, before, inventory).await {
+        match self.delta_phase(now, before, inventory, mappings).await {
             Ok((s, after)) => {
                 let after_str = after
                     .map(domain::rfc3339_utc)
@@ -551,6 +561,7 @@ impl App {
         &self,
         now: DateTime<Utc>,
         inventory: &HashSet<String>,
+        mappings: &HashMap<String, MachineMapping>,
     ) -> Result<BaselineSummary> {
         let rows = self.defender.fetch_baseline().await?;
         let mut s = BaselineSummary::default();
@@ -560,7 +571,7 @@ impl App {
             let occ = row
                 .occurrence()
                 .ok_or_else(|| SyncError::Abort("baseline row missing deviceId".into()))?;
-            let machine = match self.resolve_machine(&occ.machine_id, inventory)? {
+            let machine = match self.resolve_machine(&occ.machine_id, inventory, mappings) {
                 MachineResolution::Mapped(mm) => mm,
                 MachineResolution::Skip(reason) => {
                     s.skipped += 1;
@@ -609,6 +620,7 @@ impl App {
         now: DateTime<Utc>,
         before: DateTime<Utc>,
         inventory: &HashSet<String>,
+        mappings: &HashMap<String, MachineMapping>,
     ) -> Result<(DeltaSummary, Option<DateTime<Utc>>)> {
         let (since, clamped) = domain::requested_since(before, now, self.cfg.max_lookback_hours);
         if clamped {
@@ -636,7 +648,7 @@ impl App {
             let row = &rows[rev.event_index];
             let occ = row.occurrence().expect("event validated");
             max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
-            let machine = match self.resolve_machine(&occ.machine_id, inventory)? {
+            let machine = match self.resolve_machine(&occ.machine_id, inventory, mappings) {
                 MachineResolution::Mapped(mm) => mm,
                 MachineResolution::Skip(reason) => {
                     s.skipped += 1;
@@ -803,15 +815,17 @@ impl App {
     // -------------------------------------------------------- resolution
 
     /// §7.1: deviceId is the sole machine identity; hostname is display metadata.
+    /// Pure lookup in the per-run mapping snapshot (loaded once in `phases`).
     fn resolve_machine(
         &self,
         device_id: &str,
         inventory: &HashSet<String>,
-    ) -> Result<MachineResolution> {
-        Ok(decide_resolution(
-            self.state.machine_get(device_id)?,
+        mappings: &HashMap<String, MachineMapping>,
+    ) -> MachineResolution {
+        decide_resolution(
+            mappings.get(&device_id.to_lowercase()).cloned(),
             inventory.contains(&device_id.to_lowercase()),
-        ))
+        )
     }
 
     /// §5.6 batched resolution used by both phases: consult the per-test

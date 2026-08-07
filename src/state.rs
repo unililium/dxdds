@@ -323,6 +323,21 @@ impl State {
         rows.map(|r| r.map_err(Into::into).and_then(|m| m)).collect()
     }
 
+    /// Full mapping table in one query; callers key it by lowercased machine id
+    /// for case-insensitive lookup (mirrors `machine_get` COLLATE NOCASE).
+    /// Loaded once per run instead of one `machine_get` per event.
+    pub fn machine_all(&self) -> Result<Vec<MachineMapping>> {
+        let conn = self.conn.lock().expect("state mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT machine_id, product_id, engagement_id, test_id, endpoint_id,
+                    original_hostname, sanitised_hostname, os_platform, os_version,
+                    last_inventory_snapshot_id, deactivated_at
+             FROM machine_mapping",
+        )?;
+        let rows = stmt.query_map([], row_to_machine)?;
+        rows.map(|r| r.map_err(Into::into).and_then(|m| m)).collect()
+    }
+
     // ----------------------------------------------------------- findings
 
     pub fn finding_get(&self, key: &str) -> Result<Option<FindingMapping>> {
@@ -553,6 +568,23 @@ mod tests {
         .unwrap();
         assert_eq!(s.finding_get("k1").unwrap().unwrap().finding_id, Some(77));
         assert_eq!(s.finding_get("k2").unwrap().unwrap().finding_id, Some(88));
+    }
+
+    #[test]
+    fn machine_all_returns_all_mappings() {
+        use std::collections::HashMap;
+        let s = State::open_in_memory().unwrap();
+        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
+        s.machine_upsert(&machine("M2", Some("snap1"), None)).unwrap();
+        let all = s.machine_all().unwrap();
+        assert_eq!(all.len(), 2);
+        // Lowercased keys give case-insensitive lookup (mirrors COLLATE NOCASE).
+        let map: HashMap<String, _> = all
+            .into_iter()
+            .map(|m| (m.machine_id.to_lowercase(), m))
+            .collect();
+        assert!(map.contains_key("m1"));
+        assert!(map.contains_key("m2"));
     }
 
     #[test]
