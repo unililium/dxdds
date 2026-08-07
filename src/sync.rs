@@ -91,7 +91,6 @@ struct PendingFindings {
     entries: Vec<(String, Occurrence, Option<i64>)>,
 }
 
-#[allow(dead_code)] // wired into the unified pipeline (Task: apply_occurrence)
 impl PendingFindings {
     const FLUSH_THRESHOLD: usize = 256;
 
@@ -99,7 +98,6 @@ impl PendingFindings {
         self.entries.push((key, occ.clone(), id));
     }
 
-    #[allow(dead_code)] // used by the unified pipeline once baseline/delta adopt it
     fn is_full(&self) -> bool {
         self.entries.len() >= Self::FLUSH_THRESHOLD
     }

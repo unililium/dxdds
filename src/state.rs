@@ -412,7 +412,6 @@ impl State {
 
     /// Batched variant of `finding_upsert`: one transaction per flush window
     /// instead of one commit (fsync) per event. Same COALESCE semantics.
-    #[allow(dead_code)] // wired into the delta/baseline pipelines in the perf refactor
     pub fn finding_upsert_many(&self, entries: &[(String, Occurrence, Option<i64>)]) -> Result<()> {
         let mut conn = self.conn.lock().expect("state mutex poisoned");
         let tx = conn.transaction()?;
