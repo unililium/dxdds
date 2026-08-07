@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::domain::{rfc3339_utc, EventTuple, Occurrence};
@@ -119,8 +119,13 @@ pub struct Watermark {
     pub tuple: EventTuple,
 }
 
-fn parse_stored(s: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
+#[cfg(unix)]
+fn chmod_0600(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+}
+
+fn parse_stored(s: &str) -> Result<DateTime<Utc>> {    DateTime::parse_from_rfc3339(s)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|_| SyncError::Data(format!("invalid stored timestamp: {s}")))
 }
@@ -134,8 +139,15 @@ impl State {
         let conn = Connection::open(path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            chmod_0600(path);
+            for suffix in ["-wal", "-shm"] {
+                let mut p = path.as_os_str().to_os_string();
+                p.push(suffix);
+                let p = PathBuf::from(p);
+                if p.exists() {
+                    chmod_0600(&p);
+                }
+            }
         }
         Self::init(conn)
     }
@@ -147,6 +159,7 @@ impl State {
 
     fn init(conn: Connection) -> Result<State> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         let s = State { conn: Mutex::new(conn) };
