@@ -904,7 +904,7 @@ impl App {
             row.exploitability_level.as_deref(),
         );
         if unknown_exploit {
-            warn!("unknown exploitabilityLevel value observed {:?} (counter incremented; raw value not logged)", row.exploitability_level);
+            warn!("unknown exploitabilityLevel value observed (counter incremented; raw value not logged)");
         }
         let first_seen = row
             .first_seen_timestamp
