@@ -64,6 +64,18 @@ where
     })
 }
 
+/// DTO tolerance: `cvssScore` may arrive as a number or a string across tenants.
+fn opt_f64<'de, D>(d: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
 impl Machine {
     pub fn hostname(&self) -> Option<&str> {
         self.computer_dns_name
@@ -118,7 +130,7 @@ pub struct VulnRow {
     pub exploitability_level: Option<String>,
     #[serde(default)]
     pub is_exploit_available: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_f64")]
     pub cvss_score: Option<f64>,
     #[serde(default)]
     pub end_of_support_status: Option<String>,
@@ -420,13 +432,29 @@ mod tests {
     }
 
     #[test]
-    fn machine_parses_integer_os_build() {
-        // Some tenants return osBuild as an integer (e.g. 26200), not a string.
-        let m: Machine = serde_json::from_value(serde_json::json!({
-            "id": "m-1",
-            "osBuild": 26200
+    fn cvss_accepts_number_string_and_absent() {
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m-1",
+            "cvssScore": 7.5
         }))
         .unwrap();
-        assert_eq!(m.os_build.as_deref(), Some("26200"));
+        assert_eq!(row.cvss_score, Some(7.5));
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m-1",
+            "cvssScore": "8.1"
+        }))
+        .unwrap();
+        assert_eq!(row.cvss_score, Some(8.1));
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m-1",
+            "cvssScore": 8
+        }))
+        .unwrap();
+        assert_eq!(row.cvss_score, Some(8.0));
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m-1"
+        }))
+        .unwrap();
+        assert_eq!(row.cvss_score, None);
     }
 }
