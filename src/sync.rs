@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFinding};
 use crate::defender::{DefenderClient, Machine, VulnRow};
-use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, Status};
+use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status};
 use crate::error::{safe_code, Result, SyncError};
 use crate::state::{MachineMapping, State, Watermark};
 
@@ -45,6 +45,16 @@ struct BaselineSummary {
     reopened: u64,
     skipped: u64,
 }
+
+impl BaselineSummary {
+    fn merge(&mut self, o: BaselineSummary) {
+        self.processed += o.processed;
+        self.created += o.created;
+        self.refreshed += o.refreshed;
+        self.reopened += o.reopened;
+        self.skipped += o.skipped;
+    }
+}
 #[derive(Default)]
 struct DeltaSummary {
     processed: usize,
@@ -57,6 +67,20 @@ struct DeltaSummary {
     rbac_moves: u64,
     skipped: u64,
     invalid: u64,
+}
+
+impl DeltaSummary {
+    fn merge(&mut self, o: DeltaSummary) {
+        self.processed += o.processed;
+        self.created += o.created;
+        self.refreshed += o.refreshed;
+        self.reopened += o.reopened;
+        self.mitigated += o.mitigated;
+        self.fixed_absent += o.fixed_absent;
+        self.deduplicated += o.deduplicated;
+        self.rbac_moves += o.rbac_moves;
+        self.skipped += o.skipped;
+    }
 }
 
 /// Eager finding-ID writes (§6.6) buffered and flushed in one transaction per
@@ -95,6 +119,9 @@ enum MachineResolution {
     /// Row deliberately not processed (counted + logged, never swallowed).
     Skip(&'static str),
 }
+
+/// Bounded machine-level parallelism across the phases.
+const CONCURRENCY: usize = 8;
 
 /// Pure device-id resolution decision. Unknown and inactive devices skip the
 /// row so one offboarded machine's lingering data cannot block the import.
@@ -326,6 +353,7 @@ impl App {
             .filter(|m| !m.excluded())
             .map(|m| m.id.to_lowercase())
             .collect();
+        let mut eligible: Vec<Machine> = Vec::new();
         for m in &machines {
             if m.excluded() {
                 s.excluded += 1;
@@ -337,9 +365,43 @@ impl App {
                 continue;
             }
             s.eligible += 1;
-            self.sync_machine(m, run_id).await?;
-            s.synced += 1;
-            debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), synced = s.synced, "machine synced");
+            eligible.push(m.clone());
+        }
+        // §3.6 provisioning is per-machine independent; run bounded-concurrency
+        // so N machines no longer serialize ~N HTTP round trips.
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for m in eligible {
+            let app = self.clone();
+            let sem = sem.clone();
+            let run_id = run_id.to_string();
+            tasks.spawn(async move {
+                let _permit = sem.acquire().await.expect("semaphore closed");
+                app.sync_machine(&m, &run_id).await
+            });
+        }
+        let mut first_err = None;
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => s.synced += 1,
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                        tasks.abort_all();
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(SyncError::Abort(format!(
+                            "machine task panicked: {e}"
+                        )));
+                        tasks.abort_all();
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         // §7.4 deactivation sweep only after a fully successful inventory fetch +
         // page termination. Unreachable here if any machine/remote op failed.
@@ -565,52 +627,95 @@ impl App {
         mappings: &HashMap<String, MachineMapping>,
     ) -> Result<BaselineSummary> {
         let rows = self.defender.fetch_baseline().await?;
-        let mut s = BaselineSummary::default();
-        let mut caches: HashMap<i64, FindingCache> = HashMap::new();
-        let mut pending = PendingFindings::default();
-        for row in &rows {
-            let occ = row
-                .occurrence()
-                .ok_or_else(|| SyncError::Abort("baseline row missing deviceId".into()))?;
-            let machine = match self.resolve_machine(&occ.machine_id, inventory, mappings) {
-                MachineResolution::Mapped(mm) => mm,
-                MachineResolution::Skip(reason) => {
-                    s.skipped += 1;
-                    debug!(phase = "baseline", device = %domain::source_hash12(&occ.machine_id), reason, "row skipped");
-                    continue;
+        let groups = group_baseline_rows(&rows)?;
+        let rows = std::sync::Arc::new(rows);
+        let inventory = std::sync::Arc::new(inventory.clone());
+        let mappings = std::sync::Arc::new(mappings.clone());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (_machine_key, indices) in groups {
+            let app = self.clone();
+            let rows = rows.clone();
+            let inventory = inventory.clone();
+            let mappings = mappings.clone();
+            let sem = sem.clone();
+            tasks.spawn(async move {
+                let _permit = sem.acquire().await.expect("semaphore closed");
+                let mut local = BaselineSummary::default();
+                let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+                let mut pending = PendingFindings::default();
+                for &i in &indices {
+                    let row = &rows[i];
+                    let occ = row.occurrence().expect("grouped row validated");
+                    let machine = match app.resolve_machine(&occ.machine_id, &inventory, &mappings) {
+                        MachineResolution::Mapped(mm) => mm,
+                        MachineResolution::Skip(reason) => {
+                            local.skipped += 1;
+                            debug!(phase = "baseline", device = %domain::source_hash12(&occ.machine_id), reason, "row skipped");
+                            continue;
+                        }
+                    };
+                    let outcome = app
+                        .apply_occurrence(
+                            row,
+                            &occ,
+                            Status::New,
+                            None,
+                            None,
+                            &machine,
+                            &mut caches,
+                            &mut pending,
+                            now,
+                        )
+                        .await?;
+                    if pending.is_full() {
+                        pending.flush(&app.state)?;
+                    }
+                    match outcome {
+                        EventOutcome::Created => local.created += 1,
+                        EventOutcome::Refreshed => local.refreshed += 1,
+                        EventOutcome::Reopened => local.reopened += 1,
+                        // Mitigated/FixedAbsent/Dedup are unreachable with
+                        // Status::New and no event tuple (baseline never dedups).
+                        _ => {}
+                    }
+                    local.processed += 1;
+                    debug!(
+                        phase = "baseline",
+                        machine = %domain::machine_hash12(&machine.machine_id),
+                        occurrence = %occ.key(),
+                        outcome = ?outcome,
+                        "baseline row applied"
+                    );
                 }
-            };
-            let outcome = self
-                .apply_occurrence(
-                    row,
-                    &occ,
-                    Status::New,
-                    None,
-                    None,
-                    &machine,
-                    &mut caches,
-                    &mut pending,
-                    now,
-                )
-                .await?;
-            match outcome {
-                EventOutcome::Created => s.created += 1,
-                EventOutcome::Refreshed => s.refreshed += 1,
-                EventOutcome::Reopened => s.reopened += 1,
-                // Mitigated/FixedAbsent/Dedup are unreachable with Status::New
-                // and no event tuple (baseline never dedups).
-                _ => {}
-            }
-            s.processed += 1;
-            debug!(
-                phase = "baseline",
-                occurrence = %occ.key(),
-                outcome = ?outcome,
-                processed = s.processed,
-                "baseline row applied"
-            );
+                pending.flush(&app.state)?;
+                Ok(local)
+            });
         }
-        pending.flush(&self.state)?;
+        let mut s = BaselineSummary::default();
+        let mut first_err = None;
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(local)) => s.merge(local),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                        tasks.abort_all();
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(SyncError::Abort(format!(
+                            "baseline task panicked: {e}"
+                        )));
+                        tasks.abort_all();
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(s)
     }
 
@@ -640,70 +745,124 @@ impl App {
             invalid: invalid_rows,
             ..Default::default()
         };
-        let mut watermarks: Vec<Watermark> = Vec::new();
-        let mut max_ts: Option<DateTime<Utc>> = None;
-        // §3.4 batching: one Findings fetch per machine (test), matched in memory.
-        let mut caches: HashMap<i64, FindingCache> = HashMap::new();
-        let mut pending = PendingFindings::default();
-        for rev in &resolved {
-            let row = &rows[rev.event_index];
-            let occ = row.occurrence().expect("event validated");
-            max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
-            let machine = match self.resolve_machine(&occ.machine_id, inventory, mappings) {
-                MachineResolution::Mapped(mm) => mm,
-                MachineResolution::Skip(reason) => {
-                    s.skipped += 1;
-                    debug!(phase = "delta", device = %domain::source_hash12(&occ.machine_id), reason, "event skipped");
-                    continue;
+        let groups = partition_resolved_events(resolved, &rows)?;
+        let rows = std::sync::Arc::new(rows);
+        let inventory = std::sync::Arc::new(inventory.clone());
+        let mappings = std::sync::Arc::new(mappings.clone());
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (_machine_key, events) in groups {
+            let app = self.clone();
+            let rows = rows.clone();
+            let inventory = inventory.clone();
+            let mappings = mappings.clone();
+            let sem = sem.clone();
+            tasks.spawn(async move {
+                let _permit = sem.acquire().await.expect("semaphore closed");
+                let mut local = DeltaSummary::default();
+                let mut watermarks: Vec<Watermark> = Vec::new();
+                let mut max_ts: Option<DateTime<Utc>> = None;
+                // §3.4 batching: one Findings fetch per machine (test), matched in memory.
+                let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+                let mut pending = PendingFindings::default();
+                for rev in &events {
+                    let row = &rows[rev.event_index];
+                    let occ = row.occurrence().expect("event validated");
+                    max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
+                    let machine = match app.resolve_machine(&occ.machine_id, &inventory, &mappings) {
+                        MachineResolution::Mapped(mm) => mm,
+                        MachineResolution::Skip(reason) => {
+                            local.skipped += 1;
+                            debug!(phase = "delta", device = %domain::source_hash12(&occ.machine_id), reason, "event skipped");
+                            continue;
+                        }
+                    };
+                    let outcome = app
+                        .apply_occurrence(
+                            row,
+                            &occ,
+                            rev.status,
+                            Some(rev.tuple.0),
+                            Some(&rev.tuple),
+                            &machine,
+                            &mut caches,
+                            &mut pending,
+                            now,
+                        )
+                        .await?;
+                    if pending.is_full() {
+                        pending.flush(&app.state)?;
+                    }
+                    if outcome != EventOutcome::Dedup {
+                        watermarks.push(Watermark {
+                            occ: occ.clone(),
+                            tuple: rev.tuple.clone(),
+                        });
+                    }
+                    match outcome {
+                        EventOutcome::Dedup => local.deduplicated += 1,
+                        EventOutcome::Created => local.created += 1,
+                        EventOutcome::Refreshed => local.refreshed += 1,
+                        EventOutcome::Reopened => local.reopened += 1,
+                        EventOutcome::Mitigated => local.mitigated += 1,
+                        EventOutcome::FixedAbsent => local.fixed_absent += 1,
+                    }
+                    if rev.rbac_move {
+                        local.rbac_moves += 1;
+                    }
+                    local.processed += 1;
+                    debug!(
+                        phase = "delta",
+                        machine = %domain::machine_hash12(&machine.machine_id),
+                        occurrence = %occ.key(),
+                        status = rev.status.as_str(),
+                        event_id_hash = %domain::source_hash12(&rev.tuple.1),
+                        outcome = ?outcome,
+                        rbac_move = rev.rbac_move,
+                        "delta event applied"
+                    );
                 }
-            };
-            let outcome = self
-                .apply_occurrence(
-                    row,
-                    &occ,
-                    rev.status,
-                    Some(rev.tuple.0),
-                    Some(&rev.tuple),
-                    &machine,
-                    &mut caches,
-                    &mut pending,
-                    now,
-                )
-                .await?;
-            if outcome != EventOutcome::Dedup {
-                watermarks.push(Watermark {
-                    occ: occ.clone(),
-                    tuple: rev.tuple.clone(),
-                });
-            }
-            match outcome {
-                EventOutcome::Dedup => s.deduplicated += 1,
-                EventOutcome::Created => s.created += 1,
-                EventOutcome::Refreshed => s.refreshed += 1,
-                EventOutcome::Reopened => s.reopened += 1,
-                EventOutcome::Mitigated => s.mitigated += 1,
-                EventOutcome::FixedAbsent => s.fixed_absent += 1,
-            }
-            if rev.rbac_move {
-                s.rbac_moves += 1;
-            }
-            s.processed += 1;
-            debug!(
-                phase = "delta",
-                occurrence = %occ.key(),
-                status = rev.status.as_str(),
-                event_id_hash = %domain::source_hash12(&rev.tuple.1),
-                outcome = ?outcome,
-                rbac_move = rev.rbac_move,
-                processed = s.processed,
-                "delta event applied"
-            );
+                pending.flush(&app.state)?;
+                Ok((local, watermarks, max_ts))
+            });
         }
+        let mut all_watermarks: Vec<Watermark> = Vec::new();
+        let mut max_ts: Option<DateTime<Utc>> = None;
+        let mut first_err = None;
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok((local, wms, ts))) => {
+                    s.merge(local);
+                    all_watermarks.extend(wms);
+                    max_ts = match (max_ts, ts) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                        tasks.abort_all();
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(SyncError::Abort(format!(
+                            "delta task panicked: {e}"
+                        )));
+                        tasks.abort_all();
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        all_watermarks.sort_by(|a, b| a.tuple.cmp(&b.tuple));
 
-        pending.flush(&self.state)?;
         let after =
             max_ts.map(|mx| domain::next_cursor(before, mx, self.cfg.cursor_overlap_seconds));
-        self.state.commit_delta(after, now, &watermarks)?;
+        self.state.commit_delta(after, now, &all_watermarks)?;
         Ok((s, after))
     }
 
@@ -1025,6 +1184,45 @@ fn collect_events(rows: &[VulnRow]) -> (Vec<Event>, u64) {
         }
     }
     (events, invalid)
+}
+
+/// Group resolved events by (lowercased) machine id, preserving per-machine
+/// tuple order; groups sorted by machine id for deterministic task order.
+fn partition_resolved_events(
+    resolved: Vec<ResolvedEvent>,
+    rows: &[VulnRow],
+) -> Result<Vec<(String, Vec<ResolvedEvent>)>> {
+    let mut by_machine: HashMap<String, Vec<ResolvedEvent>> = HashMap::new();
+    for rev in resolved {
+        let occ = rows[rev.event_index]
+            .occurrence()
+            .expect("event validated before grouping");
+        by_machine
+            .entry(occ.machine_id.to_lowercase())
+            .or_default()
+            .push(rev);
+    }
+    let mut groups: Vec<(String, Vec<ResolvedEvent>)> = by_machine.into_iter().collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(groups)
+}
+
+/// Group baseline rows by (lowercased) machine id; preserves the per-row abort
+/// on a missing deviceId (baseline treats it as a phase abort, unlike delta).
+fn group_baseline_rows(rows: &[VulnRow]) -> Result<Vec<(String, Vec<usize>)>> {
+    let mut by_machine: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let occ = row
+            .occurrence()
+            .ok_or_else(|| SyncError::Abort("baseline row missing deviceId".into()))?;
+        by_machine
+            .entry(occ.machine_id.to_lowercase())
+            .or_default()
+            .push(i);
+    }
+    let mut groups: Vec<(String, Vec<usize>)> = by_machine.into_iter().collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(groups)
 }
 
 fn remote_state(remote: &Option<RemoteFinding>) -> FindingState {
@@ -1473,6 +1671,31 @@ mod tests {
                 .count(),
             1,
             "exactly one repair GET: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn partition_groups_events_by_machine_preserving_order() {
+        use chrono::TimeZone;
+        let row = |mid: &str| {
+            serde_json::from_value::<VulnRow>(serde_json::json!({ "deviceId": mid })).unwrap()
+        };
+        let rows = vec![row("B"), row("a"), row("B")];
+        let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 5).unwrap();
+        let ev = |i: usize, id: &str| ResolvedEvent {
+            event_index: i,
+            status: Status::New,
+            rbac_move: false,
+            tuple: (ts, id.into(), "New".into()),
+        };
+        let groups = partition_resolved_events(vec![ev(0, "1"), ev(1, "2"), ev(2, "3")], &rows).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "a"); // sorted by machine id
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(groups[1].0, "b");
+        assert_eq!(
+            groups[1].1.iter().map(|r| r.event_index).collect::<Vec<_>>(),
+            vec![0, 2], // per-machine order preserved
         );
     }
 
