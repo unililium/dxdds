@@ -432,6 +432,17 @@ mod tests {
     }
 
     #[test]
+    fn machine_parses_integer_os_build() {
+        // Some tenants return osBuild as an integer (e.g. 26200), not a string.
+        let m: Machine = serde_json::from_value(serde_json::json!({
+            "id": "m-1",
+            "osBuild": 26200
+        }))
+        .unwrap();
+        assert_eq!(m.os_build.as_deref(), Some("26200"));
+    }
+
+    #[test]
     fn cvss_accepts_number_string_and_absent() {
         let row: VulnRow = serde_json::from_value(serde_json::json!({
             "deviceId": "m-1",
