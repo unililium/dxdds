@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use tracing::warn;
 use url::Url;
 
+use crate::config::Config;
 use crate::domain::truncate_utf8;
 use crate::error::{Result, SyncError};
 use crate::http;
@@ -163,8 +164,15 @@ pub(crate) fn value_id(v: &Value, label: &str) -> Result<i64> {
 }
 
 impl DojoClient {
-    pub fn new(http: Client, base: Url, token: SecretString, max_attempts: u32, max_pages: u32) -> Self {
-        DojoClient { http, base, token, max_attempts, max_pages, locations_v3: std::sync::atomic::AtomicBool::new(false) }
+    pub fn new(http: Client, cfg: &Config) -> Self {
+        DojoClient {
+            http,
+            base: cfg.dd_url.clone(),
+            token: cfg.dd_api_token.clone(),
+            max_attempts: cfg.http_max_attempts,
+            max_pages: cfg.max_pages,
+            locations_v3: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -407,7 +415,6 @@ impl DojoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secrecy::SecretString;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -443,13 +450,14 @@ mod tests {
             .unwrap();
         });
         let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let client = DojoClient::new(
-            reqwest::Client::new(),
-            base,
-            SecretString::new("token".into()),
-            1,
-            10,
-        );
+        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        vars.insert("DEFENDER_TENANT_ID".into(), "t".into());
+        vars.insert("DEFENDER_CLIENT_ID".into(), "c".into());
+        vars.insert("DEFENDER_CLIENT_SECRET".into(), "s".into());
+        vars.insert("DD_URL".into(), base.as_str().into());
+        vars.insert("DD_API_TOKEN".into(), "token".into());
+        let cfg = crate::config::Config::from_map(&vars).unwrap();
+        let client = DojoClient::new(reqwest::Client::new(), &cfg);
 
         let id = client.create_finding(7, "k1", &json!({"test": 7})).await.unwrap();
         server.join().unwrap();

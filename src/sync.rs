@@ -127,27 +127,10 @@ impl App {
     /// §9.4 startup checks: Defender token + machines access, DD auth, reference
     /// entity resolution/creation. Failure is a startup failure (exit 2).
     pub async fn start(cfg: Config, state: State, http: Client) -> Result<App> {
-        let defender = DefenderClient::new(
-            http.clone(),
-            cfg.defender_api_url.clone(),
-            &cfg.defender_tenant_id,
-            cfg.defender_client_id.clone(),
-            cfg.defender_client_secret.clone(),
-            cfg.defender_scope.clone(),
-            cfg.http_max_attempts,
-            cfg.max_pages,
-            cfg.machine_page_size,
-            cfg.vuln_page_size,
-        );
+        let defender = DefenderClient::new(http.clone(), &cfg);
         defender.check_access().await?;
 
-        let dojo = defectdojo::DojoClient::new(
-            http,
-            cfg.dd_url.clone(),
-            cfg.dd_api_token.clone(),
-            cfg.http_max_attempts,
-            cfg.max_pages,
-        );
+        let dojo = DojoClient::new(http, &cfg);
         dojo.check_auth().await?;
 
         // Reference entities don't reliably honour the server-side `name` filter
@@ -1359,7 +1342,6 @@ mod tests {
     #[tokio::test]
     async fn batched_resolver_fetches_test_findings_once_and_repairs_stale_ids() {
         use crate::defectdojo::DojoClient;
-        use secrecy::SecretString;
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
@@ -1420,42 +1402,20 @@ mod tests {
         });
 
         let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let dojo = DojoClient::new(
-            reqwest::Client::new(),
-            base,
-            SecretString::new("token".into()),
-            1,
-            10,
-        );
+        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        vars.insert("DEFENDER_TENANT_ID".into(), "t".into());
+        vars.insert("DEFENDER_CLIENT_ID".into(), "c".into());
+        vars.insert("DEFENDER_CLIENT_SECRET".into(), "s".into());
+        vars.insert("DD_URL".into(), base.as_str().into());
+        vars.insert("DD_API_TOKEN".into(), "tok".into());
+        let cfg = Config::from_map(&vars).unwrap();
+        let dojo = DojoClient::new(reqwest::Client::new(), &cfg);
         let state = State::open_in_memory().unwrap();
-        let defender = DefenderClient::new(
-            reqwest::Client::new(),
-            Url::parse("https://api-eu.security.microsoft.com").unwrap(),
-            "tenant",
-            "client".into(),
-            SecretString::new("secret".into()),
-            "scope".into(),
-            1,
-            10,
-            100,
-            100,
-        );
+        let defender = DefenderClient::new(reqwest::Client::new(), &cfg); // never awaited in this test
         let app = App {
-            cfg: Config::from_map(
-                &[
-                    ("DEFENDER_TENANT_ID", "t"),
-                    ("DEFENDER_CLIENT_ID", "c"),
-                    ("DEFENDER_CLIENT_SECRET", "s"),
-                    ("DD_URL", "https://dojo.example"),
-                    ("DD_API_TOKEN", "tok"),
-                ]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            )
-            .unwrap(),
+            cfg,
             state,
-            defender, // never awaited in this test
+            defender,
             dojo,
             product_type_id: 1,
             test_type_id: 1,

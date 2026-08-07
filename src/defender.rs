@@ -14,6 +14,7 @@ use url::Url;
 
 use tracing::{debug, info};
 
+use crate::config::Config;
 use crate::domain::{self, Occurrence};
 use crate::error::{Result, SyncError};
 use crate::http;
@@ -203,31 +204,22 @@ pub struct DefenderClient {
 }
 
 impl DefenderClient {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        http: Client,
-        api: Url,
-        tenant_id: &str,
-        client_id: String,
-        secret: SecretString,
-        scope: String,
-        max_attempts: u32,
-        max_pages: u32,
-        machine_page_size: u32,
-        vuln_page_size: u32,
-    ) -> Self {
+    pub fn new(http: Client, cfg: &Config) -> Self {
         DefenderClient {
             http,
-            api,
-            token_url: format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"),
-            client_id,
-            secret,
-            scope,
+            api: cfg.defender_api_url.clone(),
+            token_url: format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                cfg.defender_tenant_id
+            ),
+            client_id: cfg.defender_client_id.clone(),
+            secret: cfg.defender_client_secret.clone(),
+            scope: cfg.defender_scope.clone(),
             cache: Mutex::new(None),
-            max_attempts,
-            max_pages,
-            machine_page_size,
-            vuln_page_size,
+            max_attempts: cfg.http_max_attempts,
+            max_pages: cfg.max_pages,
+            machine_page_size: cfg.machine_page_size,
+            vuln_page_size: cfg.vuln_page_size,
         }
     }
 
