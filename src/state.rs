@@ -378,6 +378,28 @@ impl State {
         Ok(())
     }
 
+    /// Batched variant of `finding_upsert`: one transaction per flush window
+    /// instead of one commit (fsync) per event. Same COALESCE semantics.
+    #[allow(dead_code)] // wired into the delta/baseline pipelines in the perf refactor
+    pub fn finding_upsert_many(&self, entries: &[(String, Occurrence, Option<i64>)]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("state mutex poisoned");
+        let tx = conn.transaction()?;
+        for (key, occ, finding_id) in entries {
+            tx.execute(
+                "INSERT INTO finding_mapping(
+                    occurrence_key, identity_version, machine_id,
+                    software_vendor, software_name, software_version, cve_id, finding_id, updated_at)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(occurrence_key) DO UPDATE SET
+                    finding_id = COALESCE(?7, finding_mapping.finding_id),
+                    updated_at = ?8",
+                params![key, occ.machine_id, occ.vendor, occ.name, occ.version, occ.cve, finding_id, rfc3339_utc(Utc::now())],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // -------------------------------------------------------------- runs
 
     pub fn run_insert(&self, run_id: &str, mode: &str, started_at: DateTime<Utc>) -> Result<()> {
@@ -506,6 +528,30 @@ mod tests {
         let f = s.finding_get(&key4).unwrap().unwrap();
         assert_eq!(f.finding_id, Some(4242));
         assert_eq!(f.last_event.as_ref().unwrap().1, "ev-8");
+    }
+
+    #[test]
+    fn batched_upsert_many_preserves_coalesce_semantics() {
+        let s = State::open_in_memory().unwrap();
+        let occ = |mid: &str| Occurrence {
+            machine_id: mid.into(),
+            vendor: None,
+            name: Some("n".into()),
+            version: None,
+            cve: None,
+        };
+        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
+        let occ1 = occ("m1");
+        s.finding_upsert_many(&[("k1".into(), occ1.clone(), Some(77))]).unwrap();
+        assert_eq!(s.finding_get("k1").unwrap().unwrap().finding_id, Some(77));
+        // A later batch with None must not clobber the stored id (COALESCE).
+        s.finding_upsert_many(&[
+            ("k1".into(), occ1.clone(), None),
+            ("k2".into(), occ("m1"), Some(88)),
+        ])
+        .unwrap();
+        assert_eq!(s.finding_get("k1").unwrap().unwrap().finding_id, Some(77));
+        assert_eq!(s.finding_get("k2").unwrap().unwrap().finding_id, Some(88));
     }
 
     #[test]
