@@ -356,6 +356,7 @@ impl State {
 
     /// Eager mapping write (reconcilable via natural key after a crash, §6.6).
     /// Never clobbers the event watermark; only the final delta commit does.
+    #[allow(dead_code)] // seeded by tests; production writes go through finding_upsert_many
     pub fn finding_upsert(&self, key: &str, occ: &Occurrence, finding_id: Option<i64>) -> Result<()> {
         let conn = self.conn.lock().expect("state mutex poisoned");
         conn.execute(

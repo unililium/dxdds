@@ -379,19 +379,6 @@ impl DojoClient {
         RemoteFinding::from_value(&v)
     }
 
-    pub async fn find_findings(&self, test_id: i64, key: &str) -> Result<Vec<RemoteFinding>> {
-        let params = vec![("test", test_id.to_string()), ("unique_id_from_tool", key.to_string())];
-        let rows = self.list_all("findings/", &params).await?;
-        // §3.2 deployed schema is authoritative: DD silently ignores query
-        // filters it does not recognise (django-filter), so re-scope
-        // client-side on the Finding identity fields. Without this, every
-        // occurrence after the first would adopt that test's first Finding.
-        rows.iter()
-            .filter(|v| finding_matches(v, test_id, key))
-            .map(RemoteFinding::from_value)
-            .collect()
-    }
-
     /// All Findings for one Test. Re-scoped client-side on the test id because
     /// server-side filters are best-effort (§3.2). Caller matches keys in memory.
     pub async fn find_findings_by_test(&self, test_id: i64) -> Result<Vec<RemoteFinding>> {

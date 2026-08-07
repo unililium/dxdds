@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFinding};
 use crate::defender::{DefenderClient, Machine, VulnRow};
-use crate::domain::{self, Action, Event, FindingState, Occurrence, ResolvedEvent, Status};
+use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, Status};
 use crate::error::{safe_code, Result, SyncError};
 use crate::state::{MachineMapping, State, Watermark};
 
@@ -554,6 +554,8 @@ impl App {
     ) -> Result<BaselineSummary> {
         let rows = self.defender.fetch_baseline().await?;
         let mut s = BaselineSummary::default();
+        let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+        let mut pending = PendingFindings::default();
         for row in &rows {
             let occ = row
                 .occurrence()
@@ -566,68 +568,37 @@ impl App {
                     continue;
                 }
             };
-            let payload = self.build_payload(row, &occ, &machine, now, None);
-            let remote = self.resolve_remote_finding(&machine, &occ).await?;
-            let action = domain::decide(Status::New, remote_state(&remote));
-            match action {
-                Action::Create => {
-                    let id = self
-                        .dojo
-                        .create_finding(
-                            machine.test_id,
-                            &payload.key,
-                            &defectdojo::create_body(&payload),
-                        )
-                        .await?;
-                    self.state.finding_upsert(&payload.key, &occ, Some(id))?;
-                    s.created += 1;
-                }
-                Action::Refresh => {
-                    let r = remote.expect("finding present for non-create action");
-                    self.dojo
-                        .patch(
-                            &format!("findings/{}/", r.id),
-                            &defectdojo::refresh_body(&payload, false),
-                        )
-                        .await?;
-                    s.refreshed += 1;
-                }
-                Action::Reopen => {
-                    let r = remote.expect("finding present for non-create action");
-                    self.dojo
-                        .patch(
-                            &format!("findings/{}/", r.id),
-                            &defectdojo::refresh_body(&payload, true),
-                        )
-                        .await?;
-                    s.reopened += 1;
-                }
-                Action::RefreshExceptioned => {
-                    let r = remote.expect("finding present for non-create action");
-                    self.dojo
-                        .patch(
-                            &format!("findings/{}/", r.id),
-                            &defectdojo::exceptioned_refresh_body(&payload),
-                        )
-                        .await?;
-                    // §5.3: exception flags must stay untouched. Baseline does not reopen.
-                    s.refreshed += 1;
-                }
-                _ => {
-                    return Err(SyncError::Abort(
-                        "baseline produced unexpected action".into(),
-                    ))
-                }
+            let outcome = self
+                .apply_occurrence(
+                    row,
+                    &occ,
+                    Status::New,
+                    None,
+                    None,
+                    &machine,
+                    &mut caches,
+                    &mut pending,
+                    now,
+                )
+                .await?;
+            match outcome {
+                EventOutcome::Created => s.created += 1,
+                EventOutcome::Refreshed => s.refreshed += 1,
+                EventOutcome::Reopened => s.reopened += 1,
+                // Mitigated/FixedAbsent/Dedup are unreachable with Status::New
+                // and no event tuple (baseline never dedups).
+                _ => {}
             }
             s.processed += 1;
             debug!(
                 phase = "baseline",
-                occurrence = %payload.key,
-                action = ?action,
+                occurrence = %occ.key(),
+                outcome = ?outcome,
                 processed = s.processed,
                 "baseline row applied"
             );
         }
+        pending.flush(&self.state)?;
         Ok(s)
     }
 
@@ -660,6 +631,7 @@ impl App {
         let mut max_ts: Option<DateTime<Utc>> = None;
         // §3.4 batching: one Findings fetch per machine (test), matched in memory.
         let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+        let mut pending = PendingFindings::default();
         for rev in &resolved {
             let row = &rows[rev.event_index];
             let occ = row.occurrence().expect("event validated");
@@ -673,7 +645,17 @@ impl App {
                 }
             };
             let outcome = self
-                .apply_event(row, &occ, &machine, rev, now, &mut caches)
+                .apply_occurrence(
+                    row,
+                    &occ,
+                    rev.status,
+                    Some(rev.tuple.0),
+                    Some(&rev.tuple),
+                    &machine,
+                    &mut caches,
+                    &mut pending,
+                    now,
+                )
                 .await?;
             if outcome != EventOutcome::Dedup {
                 watermarks.push(Watermark {
@@ -705,26 +687,35 @@ impl App {
             );
         }
 
+        pending.flush(&self.state)?;
         let after =
             max_ts.map(|mx| domain::next_cursor(before, mx, self.cfg.cursor_overlap_seconds));
         self.state.commit_delta(after, now, &watermarks)?;
         Ok((s, after))
     }
 
-    async fn apply_event(
+    /// Shared occurrence pipeline (baseline + delta). Staleness applies only
+    /// when a delta event tuple is provided; baseline passes `None` (no
+    /// watermark, no dedup) with `Status::New`.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_occurrence(
         &self,
         row: &VulnRow,
         occ: &Occurrence,
+        status: Status,
+        event_ts: Option<DateTime<Utc>>,
+        tuple: Option<&EventTuple>,
         machine: &MachineMapping,
-        rev: &ResolvedEvent,
-        now: DateTime<Utc>,
         caches: &mut HashMap<i64, FindingCache>,
+        pending: &mut PendingFindings,
+        now: DateTime<Utc>,
     ) -> Result<EventOutcome> {
-        if let Some(stored) = self.state.finding_get(&occ.key())? {
-            if let Some(w) = &stored.last_event {
-                if domain::is_stale(&rev.tuple, w) {
-                    return Ok(EventOutcome::Dedup);
-                }
+        if let (Some(t), Some(w)) = (
+            tuple,
+            self.state.finding_get(&occ.key())?.and_then(|m| m.last_event),
+        ) {
+            if domain::is_stale(t, &w) {
+                return Ok(EventOutcome::Dedup);
             }
         }
 
@@ -737,11 +728,11 @@ impl App {
             }
         };
 
-        let payload = self.build_payload(row, occ, machine, now, Some(rev.tuple.0));
-        let remote = self.resolve_remote_batched(occ, cache).await?;
+        let payload = self.build_payload(row, occ, machine, now, event_ts);
+        let remote = self.resolve_remote_batched(occ, cache, pending).await?;
         let state = remote_state(&remote);
 
-        match domain::decide(rev.status, state) {
+        match domain::decide(status, state) {
             Action::Create => {
                 let id = self
                     .dojo
@@ -762,7 +753,7 @@ impl App {
                     c.by_id.insert(id, rf.clone());
                     c.by_key.entry(payload.key.clone()).or_default().push(rf);
                 }
-                self.state.finding_upsert(&payload.key, occ, Some(id))?;
+                pending.push(payload.key, occ, Some(id));
                 Ok(EventOutcome::Created)
             }
             Action::Refresh => {
@@ -823,47 +814,15 @@ impl App {
         ))
     }
 
-    /// §5.6 resolve remote Finding: stored id (404 → repair) then scoped natural
-    /// key. Persists any adoption/repair eagerly. Returns None when absent.
-    async fn resolve_remote_finding(
-        &self,
-        machine: &MachineMapping,
-        occ: &Occurrence,
-    ) -> Result<Option<RemoteFinding>> {
-        let key = occ.key();
-        let stored = self.state.finding_get(&key)?;
-        if let Some(fid) = stored.as_ref().and_then(|m| m.finding_id) {
-            match self.dojo.get_finding(fid).await {
-                Ok(f) => return Ok(Some(f)),
-                Err(SyncError::NotFound(_)) => {
-                    self.state.finding_delete(&key)?; // §5.6 step 1
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let found = self.dojo.find_findings(machine.test_id, &key).await?;
-        match found.len() {
-            0 => Ok(None),
-            1 => {
-                let f = found.into_iter().next().unwrap();
-                self.state.finding_upsert(&key, occ, Some(f.id))?;
-                Ok(Some(f))
-            }
-            _ => Err(SyncError::Abort(format!(
-                "ambiguous finding lookup for test {}",
-                machine.test_id
-            ))),
-        }
-    }
-
-    /// Batched variant of §5.6 used by the delta phase: consult the per-test
+    /// §5.6 batched resolution used by both phases: consult the per-test
     /// snapshot first; only a stored id missing from the snapshot issues a single
     /// GET (404 ⇒ repair per §5.6, otherwise the finding simply postdates the
-    /// snapshot).
+    /// snapshot). Adoption writes are buffered into `pending`.
     async fn resolve_remote_batched(
         &self,
         occ: &Occurrence,
         cache: &FindingCache,
+        pending: &mut PendingFindings,
     ) -> Result<Option<RemoteFinding>> {
         let key = occ.key();
         let stored = self.state.finding_get(&key)?;
@@ -879,7 +838,7 @@ impl App {
         }
         match cache.resolve_key(&key)? {
             Some(f) => {
-                self.state.finding_upsert(&key, occ, Some(f.id))?;
+                pending.push(key, occ, Some(f.id));
                 Ok(Some(f.clone()))
             }
             None => Ok(None),
@@ -1163,6 +1122,7 @@ fn file_path_value(row: &VulnRow) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn mm(id: &str) -> MachineMapping {
         MachineMapping {
@@ -1466,19 +1426,21 @@ mod tests {
         };
         app.state.machine_upsert(&machine).unwrap();
         // Stored id 555 is NOT in the snapshot: forces the §5.6 repair GET.
-        app.state.finding_upsert(&key_a, &occ_a, Some(555)).unwrap();
+        app.state.finding_upsert_many(&[(key_a.clone(), occ_a.clone(), Some(555))]).unwrap();
 
         let cache = FindingCache::from_findings(app.dojo.find_findings_by_test(7).await.unwrap());
+        let mut pending = PendingFindings::default();
 
         // Repair path: 404 for 555 -> mapping dropped -> re-resolved from cache to 99.
-        let r1 = app.resolve_remote_batched(&occ_a, &cache).await.unwrap();
+        let r1 = app.resolve_remote_batched(&occ_a, &cache, &mut pending).await.unwrap();
         assert_eq!(r1.unwrap().id, 99);
+        pending.flush(&app.state).unwrap();
         assert_eq!(
             app.state.finding_get(&key_a).unwrap().unwrap().finding_id,
             Some(99)
         );
         // Cache hit for an unresolvable-by-id key: no network call at all.
-        let r2 = app.resolve_remote_batched(&occ_b, &cache).await.unwrap();
+        let r2 = app.resolve_remote_batched(&occ_b, &cache, &mut pending).await.unwrap();
         assert_eq!(r2.unwrap().id, 1);
 
         server.join().unwrap();
@@ -1497,5 +1459,152 @@ mod tests {
             1,
             "exactly one repair GET: {calls:?}"
         );
+    }
+
+    // ---- unified pipeline (apply_occurrence) ---------------------------------
+
+    /// Scripted mock: answers each connection in script order with the canned
+    /// body (POST → 201, everything else → 200). Returns (base url, request log
+    /// of "METHOD path" lines). An empty script exits the thread immediately.
+    fn spawn_scripted_dojo(
+        script: Vec<(&'static str, &'static str)>,
+    ) -> (url::Url, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            for (_, body) in script {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0; 8192];
+                let n = stream.read(&mut req).unwrap();
+                let head = String::from_utf8_lossy(&req[..n]);
+                let line = head.split("\r\n").next().unwrap_or("").to_string();
+                log2.lock().unwrap().push(line.clone());
+                let (status, payload) = if line.starts_with("POST ") {
+                    ("201 Created", body)
+                } else {
+                    ("200 OK", body)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .unwrap();
+            }
+        });
+        (url::Url::parse(&format!("http://{addr}")).unwrap(), log)
+    }
+
+    /// App wired to an in-memory state and the given mock Dojo origin.
+    fn test_app(dojo_base: &url::Url) -> App {
+        use crate::config::Config;
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("DEFENDER_TENANT_ID".to_string(), "t".to_string());
+        vars.insert("DEFENDER_CLIENT_ID".to_string(), "c".to_string());
+        vars.insert("DEFENDER_CLIENT_SECRET".to_string(), "s".to_string());
+        vars.insert("DD_URL".to_string(), dojo_base.as_str().to_string());
+        vars.insert("DD_API_TOKEN".to_string(), "token".to_string());
+        let cfg = Config::from_map(&vars).unwrap();
+        let state = State::open_in_memory().unwrap();
+        let http = reqwest::Client::new();
+        App {
+            defender: DefenderClient::new(http.clone(), &cfg),
+            dojo: DojoClient::new(http, &cfg),
+            cfg,
+            state,
+            product_type_id: 1,
+            test_type_id: 3,
+            environment_id: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_occurrence_creates_then_refreshes_via_cache() {
+        let script = vec![
+            // cache build: no findings yet
+            (
+                "GET /api/v2/findings/?limit=100&test=1",
+                r#"{"results":[],"next":null}"#,
+            ),
+            // create
+            ("POST /api/v2/findings/", r#"{"id":77}"#),
+            // refresh after the cache already holds 77
+            ("PATCH /api/v2/findings/77/", "{}"),
+        ];
+        let (base, log) = spawn_scripted_dojo(script);
+        let app = test_app(&base);
+        app.state.machine_upsert(&mm("m1")).unwrap();
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m1", "softwareName": "openssl", "status": "New",
+            "eventTimestamp": "2026-07-10T03:30:05Z", "id": "ev1"
+        }))
+        .unwrap();
+        let occ = row.occurrence().unwrap();
+        let key = occ.key();
+        let now = Utc::now();
+        let mut caches = HashMap::new();
+        let mut pending = PendingFindings::default();
+
+        let o1 = app
+            .apply_occurrence(&row, &occ, Status::New, Some(now), None, &mm("m1"), &mut caches, &mut pending, now)
+            .await
+            .unwrap();
+        assert_eq!(o1, EventOutcome::Created);
+        pending.flush(&app.state).unwrap();
+        assert_eq!(app.state.finding_get(&key).unwrap().unwrap().finding_id, Some(77));
+
+        let o2 = app
+            .apply_occurrence(&row, &occ, Status::New, Some(now), None, &mm("m1"), &mut caches, &mut pending, now)
+            .await
+            .unwrap();
+        assert_eq!(o2, EventOutcome::Refreshed);
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(
+            reqs.iter().filter(|l| l.starts_with("GET ")).count(),
+            1,
+            "cache build must happen once per test: {reqs:?}"
+        );
+        assert_eq!(reqs.iter().filter(|l| l.starts_with("POST ")).count(), 1);
+        assert_eq!(reqs.iter().filter(|l| l.starts_with("PATCH ")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_occurrence_dedups_stale_without_http() {
+        use chrono::TimeZone;
+        let (base, log) = spawn_scripted_dojo(vec![]);
+        let app = test_app(&base);
+        app.state.machine_upsert(&mm("m1")).unwrap();
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m1", "softwareName": "openssl", "status": "New",
+            "eventTimestamp": "2026-07-10T03:30:05Z", "id": "ev1"
+        }))
+        .unwrap();
+        let occ = row.occurrence().unwrap();
+        let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 6).unwrap();
+        // Stored watermark is newer than the event tuple -> stale.
+        app.state
+            .commit_delta(
+                None,
+                Utc::now(),
+                &[Watermark {
+                    occ: occ.clone(),
+                    tuple: (ts + chrono::Duration::seconds(1), "ev0".into(), "New".into()),
+                }],
+            )
+            .unwrap();
+        let mut caches = HashMap::new();
+        let mut pending = PendingFindings::default();
+        let tuple = (ts, "ev1".into(), "New".into());
+        let o = app
+            .apply_occurrence(&row, &occ, Status::New, Some(ts), Some(&tuple), &mm("m1"), &mut caches, &mut pending, ts)
+            .await
+            .unwrap();
+        assert_eq!(o, EventOutcome::Dedup);
+        assert!(log.lock().unwrap().is_empty(), "no HTTP calls expected for a stale event");
     }
 }
