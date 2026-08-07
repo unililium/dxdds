@@ -302,7 +302,11 @@ impl DefenderClient {
         }
     }
 
-    async fn fetch_pages(&self, first_url: String) -> Result<Vec<Value>> {
+    async fn fetch_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        first_url: String,
+        row_word: &'static str,
+    ) -> Result<Vec<T>> {
         let mut seen = HashSet::new();
         seen.insert(first_url.clone());
         let mut url = first_url;
@@ -318,7 +322,7 @@ impl DefenderClient {
             let v = self.get_json(&url).await?;
             let before = out.len();
             if let Some(items) = v.get("value").and_then(Value::as_array) {
-                out.extend(items.iter().cloned());
+                out.extend(parse_rows::<T>(items, before, row_word)?);
             }
             debug!(
                 system = "defender",
@@ -345,59 +349,65 @@ impl DefenderClient {
     }
 
     pub async fn fetch_machines(&self) -> Result<Vec<Machine>> {
-        let rows = self
-            .fetch_pages(format!(
+        self.fetch_pages(
+            format!(
                 "{}/api/machines?$top={}&$filter=isExcluded%20eq%20false",
                 self.api_str(),
                 self.machine_page_size
-            ))
-            .await?;
-        rows.into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                serde_json::from_value(v)
-                    .map_err(|e| SyncError::Defender(format!("machine row {i}: {e}")))
-            })
-            .collect()
+            ),
+            "machine",
+        )
+        .await
     }
 
     pub async fn fetch_baseline(&self) -> Result<Vec<VulnRow>> {
-        let rows = self
-            .fetch_pages(format!(
+        self.fetch_pages(
+            format!(
                 "{}/api/machines/SoftwareVulnerabilitiesByMachine?pageSize={}",
                 self.api_str(),
                 self.vuln_page_size
-            ))
-            .await?;
-        parse_vuln_rows(rows)
+            ),
+            "vulnerability",
+        )
+        .await
     }
 
     pub async fn fetch_delta(&self, since: DateTime<Utc>) -> Result<Vec<VulnRow>> {
         let rows = self
-            .fetch_pages(format!(
-                "{}/api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={}&pageSize={}",
-                self.api_str(),
-                domain::rfc3339_utc(since),
-                self.vuln_page_size
-            ))
+            .fetch_pages(
+                format!(
+                    "{}/api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={}&pageSize={}",
+                    self.api_str(),
+                    domain::rfc3339_utc(since),
+                    self.vuln_page_size
+                ),
+                "vulnerability",
+            )
             .await?;
 
         info!(
             total_rows = rows.len(),
-            top_5_rows = ?rows.iter().take(5).collect::<Vec<_>>(),
             "Vulnerability delta rows collected"
         );
 
-        parse_vuln_rows(rows)
+        Ok(rows)
     }
 }
 
-fn parse_vuln_rows(rows: Vec<Value>) -> Result<Vec<VulnRow>> {
-    rows.into_iter()
+/// Parse one page's items into `T`, reporting the global row index (start +
+/// page offset) in error messages. Parsing per page drops the intermediate
+/// `Value`s page by page instead of holding every page's raw JSON at once.
+fn parse_rows<T: serde::de::DeserializeOwned>(
+    rows: &[Value],
+    start: usize,
+    row_word: &str,
+) -> Result<Vec<T>> {
+    rows.iter()
         .enumerate()
         .map(|(i, v)| {
-            serde_json::from_value(v)
-                .map_err(|e| SyncError::Defender(format!("vulnerability row {i}: {e}")))
+            serde_json::from_value(v.clone()).map_err(|e| {
+                SyncError::Defender(format!("{row_word} row {}: {e}", start + i))
+            })
         })
         .collect()
 }
@@ -467,5 +477,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(row.cvss_score, None);
+    }
+
+    #[test]
+    fn parse_rows_reports_global_row_index() {
+        let rows: Vec<Value> =
+            serde_json::from_str(r#"[{"id":"a"},{"id":123}]"#).unwrap();
+        let err = parse_rows::<Machine>(&rows, 5, "machine").unwrap_err();
+        assert!(
+            err.to_string().contains("machine row 6"),
+            "got: {err}"
+        );
     }
 }
