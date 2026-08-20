@@ -126,7 +126,8 @@ fn chmod_0600(p: &Path) {
     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
 }
 
-fn parse_stored(s: &str) -> Result<DateTime<Utc>> {    DateTime::parse_from_rfc3339(s)
+fn parse_stored(s: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|_| SyncError::Data(format!("invalid stored timestamp: {s}")))
 }
@@ -183,7 +184,11 @@ impl State {
                 applied_at TEXT NOT NULL
             );",
         )?;
-        let version: i64 = conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))?;
+        let version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |r| r.get(0),
+        )?;
         if version < 1 {
             let tx = conn.transaction()?;
             tx.execute_batch(V1)?;
@@ -210,7 +215,11 @@ impl State {
     pub fn get_cursor(&self) -> Result<Option<DateTime<Utc>>> {
         let conn = self.conn.lock().expect("state mutex poisoned");
         let raw: Option<Option<String>> = conn
-            .query_row("SELECT value FROM cursor_state WHERE name = 'delta'", [], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM cursor_state WHERE name = 'delta'",
+                [],
+                |r| r.get(0),
+            )
             .optional()?;
         parse_opt(raw.flatten())
     }
@@ -228,7 +237,12 @@ impl State {
 
     /// §6.3 atomic commit: cursor + poll time + all per-occurrence watermarks
     /// in a single transaction. Any failure leaves everything unchanged.
-    pub fn commit_delta(&self, cursor_after: Option<DateTime<Utc>>, poll_at: DateTime<Utc>, watermarks: &[Watermark]) -> Result<()> {
+    pub fn commit_delta(
+        &self,
+        cursor_after: Option<DateTime<Utc>>,
+        poll_at: DateTime<Utc>,
+        watermarks: &[Watermark],
+    ) -> Result<()> {
         let mut conn = self.conn.lock().expect("state mutex poisoned");
         let tx = conn.transaction()?;
         let now = rfc3339_utc(poll_at);
@@ -318,7 +332,11 @@ impl State {
         Ok(())
     }
 
-    pub fn machine_set_deactivated(&self, machine_id: &str, at: Option<DateTime<Utc>>) -> Result<()> {
+    pub fn machine_set_deactivated(
+        &self,
+        machine_id: &str,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         let conn = self.conn.lock().expect("state mutex poisoned");
         conn.execute(
             "UPDATE machine_mapping SET deactivated_at = ?2, updated_at = ?3 WHERE machine_id = ?1",
@@ -340,7 +358,8 @@ impl State {
              ORDER BY machine_id",
         )?;
         let rows = stmt.query_map(params![snapshot], row_to_machine)?;
-        rows.map(|r| r.map_err(Into::into).and_then(|m| m)).collect()
+        rows.map(|r| r.map_err(Into::into).and_then(|m| m))
+            .collect()
     }
 
     /// Full mapping table in one query; callers key it by lowercased machine id
@@ -355,7 +374,8 @@ impl State {
              FROM machine_mapping",
         )?;
         let rows = stmt.query_map([], row_to_machine)?;
-        rows.map(|r| r.map_err(Into::into).and_then(|m| m)).collect()
+        rows.map(|r| r.map_err(Into::into).and_then(|m| m))
+            .collect()
     }
 
     // ----------------------------------------------------------- findings
@@ -384,7 +404,12 @@ impl State {
                 (Some(t), Some(i), Some(s)) => Some((parse_stored(&t)?, i, s)),
                 _ => None,
             };
-            Ok(FindingMapping { occurrence_key: key, machine_id, finding_id, last_event })
+            Ok(FindingMapping {
+                occurrence_key: key,
+                machine_id,
+                finding_id,
+                last_event,
+            })
         })
         .transpose()
     }
@@ -392,7 +417,12 @@ impl State {
     /// Eager mapping write (reconcilable via natural key after a crash, §6.6).
     /// Never clobbers the event watermark; only the final delta commit does.
     #[allow(dead_code)] // seeded by tests; production writes go through finding_upsert_many
-    pub fn finding_upsert(&self, key: &str, occ: &Occurrence, finding_id: Option<i64>) -> Result<()> {
+    pub fn finding_upsert(
+        &self,
+        key: &str,
+        occ: &Occurrence,
+        finding_id: Option<i64>,
+    ) -> Result<()> {
         let conn = self.conn.lock().expect("state mutex poisoned");
         conn.execute(
             "INSERT INTO finding_mapping(
@@ -402,7 +432,16 @@ impl State {
              ON CONFLICT(occurrence_key) DO UPDATE SET
                 finding_id = COALESCE(?7, finding_mapping.finding_id),
                 updated_at = ?8",
-            params![key, occ.machine_id, occ.vendor, occ.name, occ.version, occ.cve, finding_id, rfc3339_utc(Utc::now())],
+            params![
+                key,
+                occ.machine_id,
+                occ.vendor,
+                occ.name,
+                occ.version,
+                occ.cve,
+                finding_id,
+                rfc3339_utc(Utc::now())
+            ],
         )?;
         Ok(())
     }
@@ -410,7 +449,10 @@ impl State {
     /// §5.6 step 1: drop a stale local ID mapping.
     pub fn finding_delete(&self, key: &str) -> Result<()> {
         let conn = self.conn.lock().expect("state mutex poisoned");
-        conn.execute("DELETE FROM finding_mapping WHERE occurrence_key = ?1", params![key])?;
+        conn.execute(
+            "DELETE FROM finding_mapping WHERE occurrence_key = ?1",
+            params![key],
+        )?;
         Ok(())
     }
 
@@ -471,7 +513,9 @@ impl State {
     }
 }
 
-fn row_to_machine(row: &rusqlite::Row) -> rusqlite::Result<std::result::Result<MachineMapping, SyncError>> {
+fn row_to_machine(
+    row: &rusqlite::Row,
+) -> rusqlite::Result<std::result::Result<MachineMapping, SyncError>> {
     Ok((|| {
         let deactivated: Option<String> = row.get(10)?;
         Ok(MachineMapping {
@@ -499,7 +543,11 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 7, 10, h, 0, 0).unwrap()
     }
 
-    fn machine(id: &str, snapshot: Option<&str>, deactivated: Option<DateTime<Utc>>) -> MachineMapping {
+    fn machine(
+        id: &str,
+        snapshot: Option<&str>,
+        deactivated: Option<DateTime<Utc>>,
+    ) -> MachineMapping {
         MachineMapping {
             machine_id: id.into(),
             product_id: 1,
@@ -540,7 +588,8 @@ mod tests {
     fn cursor_commit_and_watermarks_atomic() {
         // oracle 5, 19: watermark persisted even with no finding; poll time updates
         let s = State::open_in_memory().unwrap();
-        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
+        s.machine_upsert(&machine("m1", Some("snap1"), None))
+            .unwrap();
         assert!(s.get_cursor().unwrap().is_none());
 
         let w4 = wm("m1", 4);
@@ -557,7 +606,13 @@ mod tests {
         assert_eq!(s.get_cursor().unwrap(), Some(ts(5)));
 
         // watermark update does not clobber a stored finding id
-        let occ = Occurrence { machine_id: "m1".into(), vendor: None, name: Some("openssl".into()), version: None, cve: None };
+        let occ = Occurrence {
+            machine_id: "m1".into(),
+            vendor: None,
+            name: Some("openssl".into()),
+            version: None,
+            cve: None,
+        };
         s.finding_upsert(&key4, &occ, Some(4242)).unwrap();
         s.commit_delta(Some(ts(8)), ts(8), &[wm("m1", 8)]).unwrap();
         let f = s.finding_get(&key4).unwrap().unwrap();
@@ -575,9 +630,11 @@ mod tests {
             version: None,
             cve: None,
         };
-        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
+        s.machine_upsert(&machine("m1", Some("snap1"), None))
+            .unwrap();
         let occ1 = occ("m1");
-        s.finding_upsert_many(&[("k1".into(), occ1.clone(), Some(77))]).unwrap();
+        s.finding_upsert_many(&[("k1".into(), occ1.clone(), Some(77))])
+            .unwrap();
         assert_eq!(s.finding_get("k1").unwrap().unwrap().finding_id, Some(77));
         // A later batch with None must not clobber the stored id (COALESCE).
         s.finding_upsert_many(&[
@@ -593,8 +650,10 @@ mod tests {
     fn machine_all_returns_all_mappings() {
         use std::collections::HashMap;
         let s = State::open_in_memory().unwrap();
-        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
-        s.machine_upsert(&machine("M2", Some("snap1"), None)).unwrap();
+        s.machine_upsert(&machine("m1", Some("snap1"), None))
+            .unwrap();
+        s.machine_upsert(&machine("M2", Some("snap1"), None))
+            .unwrap();
         let all = s.machine_all().unwrap();
         assert_eq!(all.len(), 2);
         // Lowercased keys give case-insensitive lookup (mirrors COLLATE NOCASE).
@@ -609,9 +668,12 @@ mod tests {
     #[test]
     fn sweep_candidates() {
         let s = State::open_in_memory().unwrap();
-        s.machine_upsert(&machine("m1", Some("snap1"), None)).unwrap();
-        s.machine_upsert(&machine("m2", Some("snap2"), None)).unwrap();
-        s.machine_upsert(&machine("m3", Some("snap1"), Some(ts(1)))).unwrap();
+        s.machine_upsert(&machine("m1", Some("snap1"), None))
+            .unwrap();
+        s.machine_upsert(&machine("m2", Some("snap2"), None))
+            .unwrap();
+        s.machine_upsert(&machine("m3", Some("snap1"), Some(ts(1))))
+            .unwrap();
 
         let stale = s.machines_to_deactivate("snap1").unwrap();
         assert_eq!(stale.len(), 1);
