@@ -462,7 +462,7 @@ The hash form avoids length, delimiter, and unsafe-character issues. Changing th
 | `static_finding` | `false` (SAST tick is never set on imported findings) |
 | `dynamic_finding` | `false` |
 | `known_exploited` | `true` when exploit verification (§4.3) succeeds (e.g. `ExploitIsVerified`), else `false` |
-| `file_path` | `diskPaths` + `registryPaths` joined when either is present; omitted otherwise |
+| `file_path` | `diskPaths` + `registryPaths` joined when either is present; omitted otherwise. Values exceeding DefectDojo's 4000-character limit are capped at a whole-path boundary (a single oversized path is UTF-8 truncated) |
 | `component_name` | `softwareName` |
 | `component_version` | `softwareVersion` |
 | `vulnerability_ids` | CVE object list when present; empty/omitted otherwise |

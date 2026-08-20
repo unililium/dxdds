@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 pub const IDENTITY_VERSION: &str = "v1";
 pub const ENDPOINT_HOST_MAX: usize = 255;
 pub const TITLE_MAX: usize = 511;
+/// DefectDojo `Finding.file_path` max_length; longer values are rejected with
+/// HTTP 400 ("Ensure this field has no more than 4000 characters.").
+pub const FILE_PATH_MAX: usize = 4000;
 
 // ---------------------------------------------------------------- time
 

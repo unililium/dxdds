@@ -1336,7 +1336,28 @@ fn file_path_value(row: &VulnRow) -> Option<String> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>();
-    (!values.is_empty()).then(|| values.join(", "))
+    if values.is_empty() {
+        return None;
+    }
+    // DefectDojo rejects file_path longer than 4000 chars (HTTP 400). Keep
+    // whole paths up to the limit instead of chopping one mid-string; a single
+    // oversized path alone is truncated on a UTF-8 boundary.
+    let mut out = String::new();
+    for v in &values {
+        let cand = if out.is_empty() {
+            (*v).to_string()
+        } else {
+            format!("{out}, {v}")
+        };
+        if cand.len() > domain::FILE_PATH_MAX {
+            if out.is_empty() {
+                out.push_str(domain::truncate_utf8(v, domain::FILE_PATH_MAX));
+            }
+            break;
+        }
+        out = cand;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1851,5 +1872,33 @@ mod tests {
             .unwrap();
         assert_eq!(o, EventOutcome::Dedup);
         assert!(log.lock().unwrap().is_empty(), "no HTTP calls expected for a stale event");
+    }
+
+    #[test]
+    fn file_path_value_caps_at_whole_paths() {
+        // 900-char paths: four joined fit under the limit (4*900 + 3*2 = 3606),
+        // five do not (4508) — the list must stop at the last whole path.
+        let path = format!("C:\\{}", "x".repeat(897));
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "machine-1",
+            "diskPaths": [path.clone(), path.clone(), path.clone(), path.clone(), path.clone(), path.clone()],
+        }))
+        .unwrap();
+        let fp = file_path_value(&row).unwrap();
+        assert!(fp.len() <= domain::FILE_PATH_MAX);
+        assert_eq!(fp.matches(&path).count(), 4);
+    }
+
+    #[test]
+    fn file_path_value_truncates_single_oversized_path() {
+        let big = format!("C:\\{}", "y".repeat(5000));
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "machine-1",
+            "diskPaths": [big, "D:\\ok"],
+        }))
+        .unwrap();
+        let fp = file_path_value(&row).unwrap();
+        assert_eq!(fp.len(), domain::FILE_PATH_MAX);
+        assert!(!fp.contains("D:\\ok"), "later paths must not follow a truncated one");
     }
 }
