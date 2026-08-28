@@ -131,6 +131,32 @@ fn decide_resolution(mapped: Option<MachineMapping>, in_inventory: bool) -> Mach
     }
 }
 
+fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality: Option<&str>) -> Value {
+    let mut patch = serde_json::Map::new();
+    let mut tags: Vec<String> = current
+        .get("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str().map(str::to_string))
+        .collect();
+    let old_len = tags.len();
+    for tag in defender_tags {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    if tags.len() != old_len {
+        patch.insert("tags".into(), json!(tags));
+    }
+    if criticality.is_some()
+        && current.get("business_criticality").and_then(Value::as_str) != criticality
+    {
+        patch.insert("business_criticality".into(), json!(criticality));
+    }
+    Value::Object(patch)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventOutcome {
     Dedup,
@@ -478,7 +504,15 @@ impl App {
         } else {
             display.to_string()
         };
-        let body = json!({ "name": product_name.clone(), "description": desc, "prod_type": pt });
+        let mut body = json!({
+            "name": product_name.clone(),
+            "description": desc,
+            "prod_type": pt,
+            "tags": m.tags(),
+        });
+        if let Some(criticality) = m.criticality() {
+            body["business_criticality"] = json!(criticality);
+        }
         let params = vec![
             ("name", product_name.clone()),
             ("prod_type", pt.to_string()),
@@ -516,6 +550,16 @@ impl App {
 
         match self.state.machine_get(&m.id)? {
             Some(mut mm) => {
+                let defender_tags = m.tags();
+                if !defender_tags.is_empty() || m.criticality().is_some() {
+                    let product = self.dojo.get_product(mm.product_id).await?;
+                    let patch = product_metadata_patch(&product, &defender_tags, m.criticality());
+                    if patch.as_object().is_some_and(|p| !p.is_empty()) {
+                        self.dojo
+                            .patch(&format!("products/{}/", mm.product_id), &patch)
+                            .await?;
+                    }
+                }
                 // §7.6 reactivation of a returning device.
                 if mm.deactivated_at.is_some() {
                     self.dojo
@@ -1872,6 +1916,38 @@ mod tests {
             .unwrap();
         assert_eq!(o, EventOutcome::Dedup);
         assert!(log.lock().unwrap().is_empty(), "no HTTP calls expected for a stale event");
+    }
+
+    #[test]
+    fn product_metadata_updates_only_changed_criticality() {
+        assert_eq!(
+            product_metadata_patch(&json!({"business_criticality": "low"}), &[], Some("high")),
+            json!({"business_criticality": "high"})
+        );
+        assert_eq!(
+            product_metadata_patch(&json!({"business_criticality": "high"}), &[], Some("high")),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn additive_tags_preserve_existing_and_skip_unchanged() {
+        assert_eq!(
+            product_metadata_patch(
+                &json!({"tags": ["manual", "production"]}),
+                &["production".into(), "critical".into()],
+                None
+            ),
+            json!({"tags": ["manual", "production", "critical"]})
+        );
+        assert_eq!(
+            product_metadata_patch(
+                &json!({"tags": ["manual", "production"]}),
+                &["production".into()],
+                None
+            ),
+            json!({})
+        );
     }
 
     #[test]

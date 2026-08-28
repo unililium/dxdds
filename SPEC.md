@@ -780,6 +780,14 @@ For every mapped active machine, refresh Product description when source metadat
 
 If `computerDnsName` is empty or sanitises to empty, derive a stable display host from the machine ID hash. This fallback MUST be deterministic across runs.
 
+## 7.9 Machine tags
+
+Non-empty Defender `machineTags` MUST be added to the machine's Product during every Assets phase, including for already-mapped machines. Spaces in Defender tags MUST be replaced with underscores before sending them to DefectDojo. Existing DefectDojo tags MUST be preserved, and tags absent from Defender MUST NOT be removed. Duplicate normalized Defender tags SHOULD be ignored, and a Product PATCH SHOULD be skipped when no tags are missing.
+
+## 7.10 Device criticality
+
+Defender `deviceValue` MUST map to Product `business_criticality` as `Low` → `low`, `Normal` → `medium`, and `High` → `high`. The mapped value MUST be set when creating a Product and updated during every Assets phase when it differs. Missing or unknown values MUST leave Product criticality unchanged; DefectDojo's `very low` value is never selected.
+
 ---
 
 # 8. Failure, consistency, and reliability semantics

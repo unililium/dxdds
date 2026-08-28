@@ -375,6 +375,11 @@ impl DojoClient {
         self.patch(&format!("endpoints/{}/", endpoint_id), &json!({ "host": host })).await
     }
 
+    pub async fn get_product(&self, id: i64) -> Result<Value> {
+        self.get_json(&self.url(&format!("products/{id}/")), "product")
+            .await
+    }
+
     pub async fn get_finding(&self, id: i64) -> Result<RemoteFinding> {
         let v = self.get_json(&self.url(&format!("findings/{id}/")), "finding").await?;
         RemoteFinding::from_value(&v)

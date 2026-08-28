@@ -50,6 +50,10 @@ pub struct Machine {
     pub is_excluded: Option<bool>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub machine_tags: Vec<String>,
+    #[serde(default)]
+    pub device_value: Option<String>,
 }
 
 /// DTO tolerance (§2): Defender returns `osBuild` as a string on some tenants
@@ -87,6 +91,24 @@ impl Machine {
     }
     pub fn eligible(&self) -> bool {
         domain::machine_eligible(self.health_status.as_deref())
+    }
+    pub fn tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for tag in &self.machine_tags {
+            let tag = tag.trim().replace(' ', "_");
+            if !tag.is_empty() && !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        tags
+    }
+    pub fn criticality(&self) -> Option<&'static str> {
+        match self.device_value.as_deref()?.trim().to_ascii_lowercase().as_str() {
+            "low" => Some("low"),
+            "normal" => Some("medium"),
+            "high" => Some("high"),
+            _ => None,
+        }
     }
     /// §7: excluded machines are never imported as assets, even when healthy.
     pub fn excluded(&self) -> bool {
@@ -427,17 +449,38 @@ mod tests {
             "onboardingStatus": "Onboarded",
             "managedBy": "microsoftDefenderATP",
             "isExcluded": true,
-            "version": "10.0.19045.5555"
+            "version": "10.0.19045.5555",
+            "machineTags": [" production ", "critical", "production", "Corporate servers", ""],
+            "deviceValue": "Normal"
         }))
         .unwrap();
         assert!(m.excluded());
         assert_eq!(m.managed_by.as_deref(), Some("microsoftDefenderATP"));
         assert_eq!(m.os_build.as_deref(), Some("19045.5555"));
         assert_eq!(m.version.as_deref(), Some("10.0.19045.5555"));
+        assert_eq!(m.tags(), ["production", "critical", "Corporate_servers"]);
+        assert_eq!(m.criticality(), Some("medium"));
         // Absent fields default to None/false.
         let m2: Machine = serde_json::from_value(serde_json::json!({"id": "m-2"})).unwrap();
         assert!(!m2.excluded());
         assert!(m2.managed_by.is_none());
+    }
+
+    #[test]
+    fn device_value_maps_to_defectdojo_criticality() {
+        for (value, expected) in [
+            ("Low", Some("low")),
+            ("Normal", Some("medium")),
+            ("High", Some("high")),
+            ("Unknown", None),
+        ] {
+            let m: Machine = serde_json::from_value(serde_json::json!({
+                "id": "m-1",
+                "deviceValue": value
+            }))
+            .unwrap();
+            assert_eq!(m.criticality(), expected, "{value}");
+        }
     }
 
     #[test]
