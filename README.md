@@ -43,6 +43,42 @@ cargo run --release
 * `SYNC_INTERVAL_SECONDS>0` — loop. SIGINT/SIGTERM stop after the current
   operation and exit `0`.
 
+## Asset metadata synchronization
+
+The Assets phase synchronizes metadata from every eligible Defender machine to
+its DefectDojo Product, both when the Product is created and on later runs.
+
+### Tags
+
+Defender `/api/machines` `machineTags` are synchronized additively:
+
+* missing Defender tags are added to the Product;
+* existing DefectDojo tags are preserved;
+* spaces are replaced with underscores because DefectDojo tags cannot contain
+  spaces (for example, `Corporate servers` becomes `Corporate_servers`);
+* duplicate normalized tags are ignored; and
+* tags removed from Defender are not removed from DefectDojo.
+
+### Criticality
+
+Product `business_criticality` is synchronized from Defender XDR's
+`deviceValue` field returned by `/api/machines`:
+
+| Defender `/api/machines` `deviceValue` | DefectDojo criticality |
+| --- | --- |
+| `Low` | `Low` |
+| `Normal` | `Medium` |
+| `High` | `High` |
+
+The mapped value is set when the Product is created and updated when
+`deviceValue` changes. Missing or unknown values leave the existing DefectDojo
+criticality unchanged; DefectDojo's `Very Low` value is never selected.
+
+> **Important:** this mapping deliberately uses `deviceValue` from
+> `/api/machines`, not Defender XDR's separate **Criticality** value.
+> Criticality is not present in `/api/machines`; it is available only through
+> Exposure Graphs (Advanced Hunting query needed).
+
 ## Deviation: mitigated timestamp is server-managed
 
 DefectDojo community editions reject editing the Finding `mitigated` timestamp
