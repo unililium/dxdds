@@ -5,12 +5,9 @@ use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-pub const IDENTITY_VERSION: &str = "v1";
-pub const ENDPOINT_HOST_MAX: usize = 255;
-pub const TITLE_MAX: usize = 511;
-/// DefectDojo `Finding.file_path` max_length; longer values are rejected with
-/// HTTP 400 ("Ensure this field has no more than 4000 characters.").
-pub const FILE_PATH_MAX: usize = 4000;
+const IDENTITY_VERSION: &str = "v1";
+const ENDPOINT_HOST_MAX: usize = 255;
+const TITLE_MAX: usize = 511;
 
 // ---------------------------------------------------------------- time
 
@@ -29,7 +26,7 @@ pub fn parse_source_ts(s: &str) -> Option<DateTime<Utc>> {
         .map(|n| DateTime::<Utc>::from_naive_utc_and_offset(n, Utc))
 }
 
-pub fn floor_to_second(t: DateTime<Utc>) -> DateTime<Utc> {
+fn floor_to_second(t: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(t.timestamp(), 0).unwrap_or(t)
 }
 
@@ -85,10 +82,6 @@ pub fn source_hash12(s: &str) -> String {
     hex(&Sha256::digest(s.as_bytes())[..6])
 }
 
-pub fn machine_hash12(machine_id: &str) -> String {
-    source_hash12(machine_id)
-}
-
 // ---------------------------------------------------- host sanitisation
 
 /// §3.8 canonical endpoint host sanitisation.
@@ -106,7 +99,7 @@ pub fn sanitize_hostname(raw: &str, machine_id: &str) -> String {
         }
     }
     let cleaned = out.trim_matches(|c| c == '-' || c == '.').to_string();
-    let hash = machine_hash12(machine_id);
+    let hash = source_hash12(machine_id);
     let mut host = if cleaned.is_empty() {
         format!("device-{hash}")
     } else {
@@ -130,7 +123,7 @@ pub fn sanitize_hostname(raw: &str, machine_id: &str) -> String {
 pub fn display_name(original: Option<&str>, machine_id: &str) -> String {
     match original.map(str::trim).filter(|s| !s.is_empty()) {
         Some(h) => truncate_utf8(h, ENDPOINT_HOST_MAX).to_string(),
-        None => format!("device-{}", machine_hash12(machine_id)),
+        None => format!("device-{}", source_hash12(machine_id)),
     }
 }
 
@@ -350,23 +343,7 @@ pub fn exploit_verified(available: Option<bool>, level: Option<&str>) -> (bool, 
     }
 }
 
-// ------------------------------------------------------------- machines
-
-/// §7.3: missing/null eligible; case-insensitive "Active" eligible; else not.
-pub fn machine_eligible(health: Option<&str>) -> bool {
-    match health {
-        None => true,
-        Some(s) => s.trim().eq_ignore_ascii_case("active"),
-    }
-}
-
 // ---------------------------------------------------------- finding text
-
-pub fn recommended_update_text(r: Option<&str>) -> Option<String> {
-    r.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
 
 /// §4.2 mitigation: recommended update/KB when present, else vendor guidance.
 /// Appends the recommended-update URL as a markdown link when available.
@@ -375,7 +352,11 @@ pub fn mitigation_text(
     url: Option<&str>,
     software: Option<&str>,
 ) -> Option<String> {
-    let mut text = recommended_update_text(recommended).or_else(|| {
+    let mut text = recommended
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
         software
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -583,12 +564,12 @@ mod tests {
         let long = "h".repeat(300);
         let h = sanitize_hostname(&long, "m");
         assert!(h.len() <= ENDPOINT_HOST_MAX);
-        assert!(h.ends_with(&machine_hash12("m")));
+        assert!(h.ends_with(&source_hash12("m")));
         // Any run of allowed chars exceeding the limit triggers truncation + hash suffix.
         let big = "a".repeat(300);
         let h2 = sanitize_hostname(&big, "m");
         assert!(h2.len() <= ENDPOINT_HOST_MAX);
-        assert!(h2.ends_with(&machine_hash12("m")));
+        assert!(h2.ends_with(&source_hash12("m")));
         assert!(std::str::from_utf8(h2.as_bytes()).is_ok());
     }
 
@@ -786,17 +767,6 @@ mod tests {
         let (s2, c2) = requested_since(now - Duration::hours(1), now, 336);
         assert!(!c2);
         assert_eq!(s2, now - Duration::hours(1));
-    }
-
-    // ---- machines (oracle 25-28)
-
-    #[test]
-    fn health_eligibility() {
-        assert!(machine_eligible(None));
-        assert!(machine_eligible(Some("Active")));
-        assert!(machine_eligible(Some(" active ")));
-        assert!(!machine_eligible(Some("Inactive")));
-        assert!(!machine_eligible(Some("ImpairedCommunication")));
     }
 
     #[test]

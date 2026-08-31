@@ -114,14 +114,7 @@ async fn async_main() -> i32 {
             return 2;
         }
     };
-    let http = match sync::build_http_client(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "could not build HTTP client");
-            return 2;
-        }
-    };
-    let app = match sync::App::start(cfg, state, http).await {
+    let app = match sync::App::start(cfg, state).await {
         Ok(a) => a,
         Err(e) => {
             error!(error = %e, "startup checks failed");

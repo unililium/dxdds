@@ -120,6 +120,8 @@ enum MachineResolution {
 
 /// Bounded machine-level parallelism across the phases.
 const CONCURRENCY: usize = 8;
+/// DefectDojo `Finding.file_path` max_length.
+const FILE_PATH_MAX: usize = 4000;
 
 /// Pure device-id resolution decision. Unknown and inactive devices skip the
 /// row so one offboarded machine's lingering data cannot block the import.
@@ -168,7 +170,7 @@ enum EventOutcome {
 }
 
 /// Build the shared HTTP client with the configured TLS roots (§3.1, §2.3).
-pub fn build_http_client(cfg: &Config) -> Result<Client> {
+fn build_http_client(cfg: &Config) -> Result<Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(cfg.http_connect_timeout)
         .timeout(cfg.http_request_timeout)
@@ -208,7 +210,8 @@ async fn ensure_named(dojo: &DojoClient, label: &str, path: &str, name: &str) ->
 impl App {
     /// §9.4 startup checks: Defender token + machines access, DD auth, reference
     /// entity resolution/creation. Failure is a startup failure (exit 2).
-    pub async fn start(cfg: Config, state: State, http: Client) -> Result<App> {
+    pub async fn start(cfg: Config, state: State) -> Result<App> {
+        let http = build_http_client(&cfg)?;
         let defender = DefenderClient::new(http.clone(), &cfg);
         defender.check_access().await?;
 
@@ -390,11 +393,11 @@ impl App {
         for m in &machines {
             if m.excluded() {
                 s.excluded += 1;
-                debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), "machine skipped (excluded)");
+                debug!(phase = "assets", machine = %domain::source_hash12(&m.id), "machine skipped (excluded)");
                 continue;
             }
             if !m.eligible() {
-                debug!(phase = "assets", machine = %domain::machine_hash12(&m.id), health = ?m.health_status, "machine skipped (not eligible)");
+                debug!(phase = "assets", machine = %domain::source_hash12(&m.id), health = ?m.health_status, "machine skipped (not eligible)");
                 continue;
             }
             s.eligible += 1;
@@ -499,7 +502,7 @@ impl App {
         // No owned product. If the bare name is held by a non-owned product, the
         // global unique constraint would reject a second create, so disambiguate.
         let product_name = if name_taken_by_other {
-            let hash = domain::machine_hash12(&m.id);
+            let hash = domain::source_hash12(&m.id);
             format!("{display} #{hash}")
         } else {
             display.to_string()
@@ -733,7 +736,7 @@ impl App {
                     local.processed += 1;
                     debug!(
                         phase = "baseline",
-                        machine = %domain::machine_hash12(&machine.machine_id),
+                        machine = %domain::source_hash12(&machine.machine_id),
                         occurrence = %occ.key(),
                         outcome = ?outcome,
                         "baseline row applied"
@@ -864,7 +867,7 @@ impl App {
                     local.processed += 1;
                     debug!(
                         phase = "delta",
-                        machine = %domain::machine_hash12(&machine.machine_id),
+                        machine = %domain::source_hash12(&machine.machine_id),
                         occurrence = %occ.key(),
                         status = rev.status.as_str(),
                         event_id_hash = %domain::source_hash12(&rev.tuple.1),
@@ -1393,9 +1396,9 @@ fn file_path_value(row: &VulnRow) -> Option<String> {
         } else {
             format!("{out}, {v}")
         };
-        if cand.len() > domain::FILE_PATH_MAX {
+        if cand.len() > FILE_PATH_MAX {
             if out.is_empty() {
-                out.push_str(domain::truncate_utf8(v, domain::FILE_PATH_MAX));
+                out.push_str(domain::truncate_utf8(v, FILE_PATH_MAX));
             }
             break;
         }
@@ -1961,7 +1964,7 @@ mod tests {
         }))
         .unwrap();
         let fp = file_path_value(&row).unwrap();
-        assert!(fp.len() <= domain::FILE_PATH_MAX);
+        assert!(fp.len() <= FILE_PATH_MAX);
         assert_eq!(fp.matches(&path).count(), 4);
     }
 
@@ -1974,7 +1977,7 @@ mod tests {
         }))
         .unwrap();
         let fp = file_path_value(&row).unwrap();
-        assert_eq!(fp.len(), domain::FILE_PATH_MAX);
+        assert_eq!(fp.len(), FILE_PATH_MAX);
         assert!(!fp.contains("D:\\ok"), "later paths must not follow a truncated one");
     }
 }

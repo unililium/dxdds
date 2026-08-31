@@ -90,7 +90,9 @@ impl Machine {
             .filter(|s| !s.is_empty())
     }
     pub fn eligible(&self) -> bool {
-        domain::machine_eligible(self.health_status.as_deref())
+        self.health_status
+            .as_deref()
+            .is_none_or(|s| s.trim().eq_ignore_ascii_case("active"))
     }
     pub fn tags(&self) -> Vec<String> {
         let mut tags = Vec::new();
@@ -464,6 +466,24 @@ mod tests {
         let m2: Machine = serde_json::from_value(serde_json::json!({"id": "m-2"})).unwrap();
         assert!(!m2.excluded());
         assert!(m2.managed_by.is_none());
+    }
+
+    #[test]
+    fn machine_health_eligibility() {
+        for (health, expected) in [
+            (None, true),
+            (Some("Active"), true),
+            (Some(" active "), true),
+            (Some("Inactive"), false),
+            (Some("ImpairedCommunication"), false),
+        ] {
+            let m: Machine = serde_json::from_value(serde_json::json!({
+                "id": "m-1",
+                "healthStatus": health,
+            }))
+            .unwrap();
+            assert_eq!(m.eligible(), expected, "{health:?}");
+        }
     }
 
     #[test]
