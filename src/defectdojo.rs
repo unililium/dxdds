@@ -164,6 +164,19 @@ pub(crate) fn value_id(v: &Value, label: &str) -> Result<i64> {
     })
 }
 
+pub(crate) fn references_id(v: &Value, field: &str, id: i64) -> bool {
+    v.get(field).and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.get("id").and_then(Value::as_i64))
+    }) == Some(id)
+}
+
+fn endpoint_matches(v: &Value, host: &str, product_id: i64) -> bool {
+    v.get("host").and_then(Value::as_str) == Some(host)
+        && references_id(v, "product", product_id)
+}
+
 impl DojoClient {
     pub fn new(http: Client, cfg: &Config) -> Self {
         DojoClient {
@@ -344,10 +357,10 @@ impl DojoClient {
         }
         let params = vec![("host", host.to_string()), ("product", product_id.to_string())];
         let all = self.list_all("endpoints/", &params).await?;
-        // Filter client-side: the host filter is supported on V3 GET, but be safe.
+        // Server-side filters are best-effort; enforce the full scoped key here.
         let owned: Vec<&Value> = all
             .iter()
-            .filter(|v| v.get("host").and_then(Value::as_str).map(|s| s == host).unwrap_or(false))
+            .filter(|v| endpoint_matches(v, host, product_id))
             .collect();
         match owned.len() {
             1 => return Ok(Some(value_id(owned[0], "endpoint")?)),
@@ -457,6 +470,18 @@ mod tests {
 
         assert_eq!(id, 42);
         assert_eq!(*methods.lock().unwrap(), ["POST"]);
+    }
+
+    #[test]
+    fn endpoint_scoped_key_client_side() {
+        assert!(endpoint_matches(&json!({"host": "a", "product": 7}), "a", 7));
+        assert!(endpoint_matches(
+            &json!({"host": "a", "product": {"id": 7}}),
+            "a",
+            7
+        ));
+        assert!(!endpoint_matches(&json!({"host": "a", "product": 8}), "a", 7));
+        assert!(!endpoint_matches(&json!({"host": "b", "product": 7}), "a", 7));
     }
 
     #[test]

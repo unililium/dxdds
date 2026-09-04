@@ -190,6 +190,17 @@ fn build_http_client(cfg: &Config) -> Result<Client> {
 
 /// Reference entities (product type / test type / environment) are matched
 /// by name client-side because DRF ignores unknown filter params (§3.2).
+fn engagement_matches(v: &Value, name: &str, product_id: i64) -> bool {
+    v.get("name").and_then(Value::as_str) == Some(name)
+        && defectdojo::references_id(v, "product", product_id)
+}
+
+fn test_matches(v: &Value, title: &str, engagement_id: i64, test_type_id: i64) -> bool {
+    v.get("title").and_then(Value::as_str) == Some(title)
+        && defectdojo::references_id(v, "engagement", engagement_id)
+        && defectdojo::references_id(v, "test_type", test_type_id)
+}
+
 async fn ensure_named(dojo: &DojoClient, label: &str, path: &str, name: &str) -> Result<i64> {
     let n = name.to_string();
     dojo.lookup_or_create(
@@ -625,7 +636,10 @@ impl App {
                             "target_end": far.to_string(),
                             "status": "In Progress",
                         }),
-                        |_| true,
+                        {
+                            let name = self.cfg.engagement_name.clone();
+                            move |v| engagement_matches(v, &name, product_id)
+                        },
                     )
                     .await?;
 
@@ -648,7 +662,11 @@ impl App {
                             "target_start": now_str,
                             "target_end": far_str,
                         }),
-                        |_| true,
+                        {
+                            let title = self.cfg.test_name.clone();
+                            let test_type_id = self.test_type_id;
+                            move |v| test_matches(v, &title, engagement_id, test_type_id)
+                        },
                     )
                     .await?;
 
@@ -822,7 +840,6 @@ impl App {
                 for rev in &events {
                     let row = &rows[rev.event_index];
                     let occ = row.occurrence().expect("event validated");
-                    max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
                     let machine = match app.resolve_machine(&occ.machine_id, &inventory, &mappings) {
                         MachineResolution::Mapped(mm) => mm,
                         MachineResolution::Skip(reason) => {
@@ -844,6 +861,7 @@ impl App {
                             now,
                         )
                         .await?;
+                    max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
                     if pending.is_full() {
                         pending.flush(&app.state)?;
                     }
@@ -990,6 +1008,7 @@ impl App {
                         &defectdojo::refresh_body(&payload, false),
                     )
                     .await?;
+                cache.set_lifecycle(r.id, true, false);
                 Ok(EventOutcome::Refreshed)
             }
             Action::Reopen => {
@@ -1000,6 +1019,7 @@ impl App {
                         &defectdojo::refresh_body(&payload, true),
                     )
                     .await?;
+                cache.set_lifecycle(r.id, true, false);
                 Ok(EventOutcome::Reopened)
             }
             Action::RefreshExceptioned => {
@@ -1020,6 +1040,7 @@ impl App {
                         &defectdojo::mitigate_body(payload.mitigation.clone()),
                     )
                     .await?;
+                cache.set_lifecycle(r.id, false, true);
                 Ok(EventOutcome::Mitigated)
             }
             Action::FixedAbsent => Ok(EventOutcome::FixedAbsent),
@@ -1157,6 +1178,17 @@ impl FindingCache {
             by_id.insert(f.id, f);
         }
         FindingCache { by_key, by_id }
+    }
+
+    fn set_lifecycle(&mut self, id: i64, active: bool, mitigated: bool) {
+        if let Some(finding) = self.by_id.get_mut(&id) {
+            finding.active = active;
+            finding.mitigated = mitigated;
+        }
+        for finding in self.by_key.values_mut().flatten().filter(|f| f.id == id) {
+            finding.active = active;
+            finding.mitigated = mitigated;
+        }
     }
 
     /// Natural-key lookup preserving the ambiguous-match abort (§5.6 step 5).
@@ -1490,6 +1522,32 @@ mod tests {
     }
 
     #[test]
+    fn scoped_engagement_and_test_keys_reject_unrelated_rows() {
+        assert!(engagement_matches(
+            &json!({"name": "Defender", "product": 7}),
+            "Defender",
+            7
+        ));
+        assert!(!engagement_matches(
+            &json!({"name": "Defender", "product": 8}),
+            "Defender",
+            7
+        ));
+        assert!(test_matches(
+            &json!({"title": "Machine test", "engagement": {"id": 11}, "test_type": 3}),
+            "Machine test",
+            11,
+            3
+        ));
+        assert!(!test_matches(
+            &json!({"title": "Machine test", "engagement": 11, "test_type": 4}),
+            "Machine test",
+            11,
+            3
+        ));
+    }
+
+    #[test]
     fn device_resolution_policy() {
         // Direct mapping always wins.
         assert!(matches!(
@@ -1601,6 +1659,29 @@ mod tests {
         assert!(cache.resolve_key("k3").unwrap().is_none()); // absent key
         assert!(cache.resolve_key("k0").unwrap().is_none());
         assert_eq!(cache.by_id.get(&3).unwrap().id, 3); // keyless finding still id-resolvable
+    }
+
+    #[test]
+    fn finding_cache_tracks_lifecycle_changes_in_both_indexes() {
+        let finding = RemoteFinding {
+            id: 1,
+            active: true,
+            mitigated: false,
+            exceptioned: false,
+            key: Some("k".into()),
+        };
+        let mut cache = FindingCache::from_findings(vec![finding]);
+
+        cache.set_lifecycle(1, false, true);
+        assert_eq!(
+            remote_state(&cache.resolve_key("k").unwrap().cloned()),
+            FindingState::Ordinary {
+                active: false,
+                mitigated: true
+            }
+        );
+        assert!(!cache.by_id[&1].active);
+        assert!(cache.by_id[&1].mitigated);
     }
 
     #[test]
@@ -1884,6 +1965,61 @@ mod tests {
         );
         assert_eq!(reqs.iter().filter(|l| l.starts_with("POST ")).count(), 1);
         assert_eq!(reqs.iter().filter(|l| l.starts_with("PATCH ")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_occurrence_uses_same_run_lifecycle_state() {
+        let script = vec![
+            ("PATCH /api/v2/findings/77/", "{}"),
+            ("PATCH /api/v2/findings/77/", "{}"),
+            ("PATCH /api/v2/findings/77/", "{}"),
+        ];
+        let (base, _) = spawn_scripted_dojo(script);
+        let app = test_app(&base);
+        let row: VulnRow = serde_json::from_value(serde_json::json!({
+            "deviceId": "m1", "softwareName": "openssl"
+        }))
+        .unwrap();
+        let occ = row.occurrence().unwrap();
+        let key = occ.key();
+        let finding = RemoteFinding {
+            id: 77,
+            active: true,
+            mitigated: false,
+            exceptioned: false,
+            key: Some(key.clone()),
+        };
+        let mut caches = HashMap::from([(1, FindingCache::from_findings(vec![finding]))]);
+        let mut pending = PendingFindings::default();
+        let now = Utc::now();
+
+        let mut outcomes = Vec::new();
+        for status in [Status::New, Status::Fixed, Status::New] {
+            outcomes.push(
+                app.apply_occurrence(
+                    &row,
+                    &occ,
+                    status,
+                    Some(now),
+                    None,
+                    &mm("m1"),
+                    &mut caches,
+                    &mut pending,
+                    now,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        assert_eq!(
+            outcomes,
+            [
+                EventOutcome::Refreshed,
+                EventOutcome::Mitigated,
+                EventOutcome::Reopened
+            ]
+        );
     }
 
     #[tokio::test]
