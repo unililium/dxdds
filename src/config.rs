@@ -58,9 +58,19 @@ fn str_or(vars: &HashMap<String, String>, key: &str, default: &str) -> String {
     get(vars, key).unwrap_or(default).to_string()
 }
 
-fn boolean(vars: &HashMap<String, String>, key: &str, default: bool) -> bool {
-    match get(vars, key) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+fn boolean(
+    vars: &HashMap<String, String>,
+    key: &str,
+    default: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    match get(vars, key).map(str::to_ascii_lowercase).as_deref() {
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
+        Some(_) => {
+            errors.push(format!("{key}: must be true/false, yes/no, or 1/0"));
+            default
+        }
         None => default,
     }
 }
@@ -168,7 +178,8 @@ impl Config {
             }
         };
 
-        let allow_insecure = boolean(vars, "DD_ALLOW_INSECURE_HTTP", false);
+        let allow_insecure = boolean(vars, "DD_ALLOW_INSECURE_HTTP", false, &mut errors);
+        let run_baseline = boolean(vars, "SYNC_RUN_BASELINE", true, &mut errors);
         let dd_url = dd_url_raw.and_then(|raw| match Url::parse(&raw) {
             Ok(u) if u.host().is_some() => match u.scheme() {
                 "https" => Some(u),
@@ -241,7 +252,7 @@ impl Config {
             interval_seconds: interval,
             max_lookback_hours: lookback,
             cursor_overlap_seconds: overlap,
-            run_baseline: boolean(vars, "SYNC_RUN_BASELINE", true),
+            run_baseline,
             max_pages,
             state_db_path: db_path,
             log_level: str_or(vars, "LOG_LEVEL", "INFO"),
@@ -312,6 +323,16 @@ mod tests {
             let mut v = base_vars();
             v.insert(k.into(), bad.into());
             assert!(Config::from_map(&v).is_err(), "{k}={bad} accepted");
+        }
+    }
+
+    #[test]
+    fn invalid_booleans_are_rejected() {
+        for key in ["DD_ALLOW_INSECURE_HTTP", "SYNC_RUN_BASELINE"] {
+            let mut vars = base_vars();
+            vars.insert(key.into(), "treu".into());
+            let errors = Config::from_map(&vars).unwrap_err();
+            assert!(errors.iter().any(|error| error.starts_with(key)));
         }
     }
 

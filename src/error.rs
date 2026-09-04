@@ -10,6 +10,8 @@ pub enum SyncError {
     Auth(String),
     #[error("defender API error: {0}")]
     Defender(String),
+    #[error("defectdojo API forbidden: {0}")]
+    Forbidden(String),
     #[error("defectdojo API error: {0}")]
     DefectDojo(String),
     #[error("protocol error: {0}")]
@@ -37,6 +39,7 @@ pub fn safe_code(e: &SyncError) -> &'static str {
         SyncError::Lock(_) => "lock",
         SyncError::Auth(_) => "auth",
         SyncError::Defender(_) => "defender_api",
+        SyncError::Forbidden(_) => "defectdojo_forbidden",
         SyncError::DefectDojo(_) => "defectdojo_api",
         SyncError::Protocol(_) => "protocol",
         SyncError::NotFound(_) => "not_found",

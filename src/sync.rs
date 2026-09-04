@@ -564,15 +564,20 @@ impl App {
 
         match self.state.machine_get(&m.id)? {
             Some(mut mm) => {
-                let defender_tags = m.tags();
-                if !defender_tags.is_empty() || m.criticality().is_some() {
-                    let product = self.dojo.get_product(mm.product_id).await?;
-                    let patch = product_metadata_patch(&product, &defender_tags, m.criticality());
-                    if patch.as_object().is_some_and(|p| !p.is_empty()) {
-                        self.dojo
-                            .patch(&format!("products/{}/", mm.product_id), &patch)
-                            .await?;
-                    }
+                let product = self.dojo.get_product(mm.product_id).await?;
+                let mut patch = product_metadata_patch(&product, &m.tags(), m.criticality());
+                let fields = patch.as_object_mut().expect("metadata patch is an object");
+                if product.get("description").and_then(Value::as_str) != Some(desc.as_str()) {
+                    fields.insert("description".into(), json!(desc));
+                }
+                let renamed = mm.original_hostname.as_deref() != orig.as_deref();
+                if renamed {
+                    fields.insert("name".into(), json!(display));
+                }
+                if !fields.is_empty() {
+                    self.dojo
+                        .patch(&format!("products/{}/", mm.product_id), &patch)
+                        .await?;
                 }
                 // §7.6 reactivation of a returning device.
                 if mm.deactivated_at.is_some() {
@@ -586,24 +591,10 @@ impl App {
                     mm.deactivated_at = None;
                 }
                 // §7.5 rename.
-                if mm.original_hostname.as_deref() != orig.as_deref() {
-                    self.dojo
-                        .patch(
-                            &format!("products/{}/", mm.product_id),
-                            &json!({ "name": display, "description": desc }),
-                        )
-                        .await?;
+                if renamed {
                     if let Some(eid) = mm.endpoint_id {
                         self.dojo.patch_endpoint_host(eid, &sanitised).await?;
                     }
-                } else if mm.os_platform != m.os_platform || mm.os_version != m.os_version {
-                    // §7.7 metadata refresh only when source metadata differs.
-                    self.dojo
-                        .patch(
-                            &format!("products/{}/", mm.product_id),
-                            &json!({ "description": desc }),
-                        )
-                        .await?;
                 }
                 mm.original_hostname = orig;
                 mm.sanitised_hostname = sanitised;

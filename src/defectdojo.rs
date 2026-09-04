@@ -320,7 +320,12 @@ impl DojoClient {
         }
         if !(200..300).contains(&status) {
             let snippet = truncate_utf8(&resp.text().await.unwrap_or_default(), 500).to_string();
-            return Err(SyncError::DefectDojo(format!("POST {path} failed: HTTP {status}: {snippet}")));
+            let message = format!("POST {path} failed: HTTP {status}: {snippet}");
+            return Err(if status == reqwest::StatusCode::FORBIDDEN.as_u16() {
+                SyncError::Forbidden(message)
+            } else {
+                SyncError::DefectDojo(message)
+            });
         }
         http::json_body(resp, path).await
     }
@@ -344,6 +349,21 @@ impl DojoClient {
         Ok(())
     }
 
+    async fn create_endpoint_inner<F>(
+        &self,
+        host: &str,
+        product_id: i64,
+        owned: &F,
+    ) -> Result<i64>
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let params = vec![("host", host.to_string()), ("product", product_id.to_string())];
+        let body = json!({ "host": host, "product": product_id });
+        self.lookup_or_create("endpoint", "endpoints/", &params, &body, owned)
+            .await
+    }
+
     /// Resolve-or-create a legacy Endpoint (host+product). On a V3_FEATURE_LOCATIONS
     /// deployment `POST endpoints/` returns 403; in that case the endpoint
     /// association degrades to a no-op (display metadata, §3.8). Returns the
@@ -355,24 +375,10 @@ impl DojoClient {
         {
             return Ok(None);
         }
-        let params = vec![("host", host.to_string()), ("product", product_id.to_string())];
-        let all = self.list_all("endpoints/", &params).await?;
-        // Server-side filters are best-effort; enforce the full scoped key here.
-        let owned: Vec<&Value> = all
-            .iter()
-            .filter(|v| endpoint_matches(v, host, product_id))
-            .collect();
-        match owned.len() {
-            1 => return Ok(Some(value_id(owned[0], "endpoint")?)),
-            n if n > 1 => {
-                return Err(SyncError::Abort(format!("ambiguous endpoint lookup: {n} matching endpoints")))
-            }
-            _ => {}
-        }
-        let body = json!({ "host": host, "product": product_id });
-        match self.post_once("endpoints/", &body).await {
-            Ok(v) => Ok(Some(value_id(&v, "endpoint")?)),
-            Err(SyncError::DefectDojo(msg)) if msg.contains("V3_FEATURE_LOCATIONS") => {
+        let owned = |v: &Value| endpoint_matches(v, host, product_id);
+        match self.create_endpoint_inner(host, product_id, &owned).await {
+            Ok(id) => Ok(Some(id)),
+            Err(SyncError::Forbidden(_)) => {
                 warn!("DefectDojo V3_FEATURE_LOCATIONS is enabled: legacy endpoint writes are disabled.");
                 warn!("Host->Endpoint association will be skipped; Findings are still tracked per machine via the Test/Product hierarchy.");
                 warn!("Full V3 Locations wiring (url/location_products/location_findings) requires the target Pro OpenAPI schema (SPEC.md §3.2).");
@@ -470,6 +476,39 @@ mod tests {
 
         assert_eq!(id, 42);
         assert_eq!(*methods.lock().unwrap(), ["POST"]);
+    }
+
+    #[tokio::test]
+    async fn endpoint_403_enables_locations_v3_without_matching_body_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"results\":[],\"next\":null}",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut vars = std::collections::HashMap::new();
+        for (key, value) in [
+            ("DEFENDER_TENANT_ID", "t"),
+            ("DEFENDER_CLIENT_ID", "c"),
+            ("DEFENDER_CLIENT_SECRET", "s"),
+            ("DD_API_TOKEN", "token"),
+        ] {
+            vars.insert(key.into(), value.into());
+        }
+        vars.insert("DD_URL".into(), format!("http://{addr}"));
+        let cfg = crate::config::Config::from_map(&vars).unwrap();
+        let client = DojoClient::new(reqwest::Client::new(), &cfg);
+
+        assert_eq!(client.create_endpoint("host", 7).await.unwrap(), None);
+        assert!(client.locations_v3.load(std::sync::atomic::Ordering::Relaxed));
+        server.join().unwrap();
     }
 
     #[test]
