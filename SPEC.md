@@ -901,6 +901,7 @@ On shutdown:
 | `DD_API_TOKEN_FILE` | — | Optional secret-file alternative |
 | `DD_ALLOW_INSECURE_HTTP` | `false` | Explicit non-loopback HTTP override |
 | `DD_CA_BUNDLE_PATH` | — | Optional custom CA bundle |
+| `DD_PAGE_SIZE` | `1000` | DefectDojo DRF list page size (`1..=10000`) |
 | `DD_PRODUCT_TYPE_NAME` | `Defender XDR` | Shared Product Type |
 | `DD_PRODUCT_DESCRIPTION` | `Managed by Defender XDR sync` | Base description |
 | `DD_ENGAGEMENT_NAME` | `Defender XDR Sync` | Per-Product Engagement name |

@@ -228,6 +228,7 @@ impl App {
 
         let dojo = DojoClient::new(http, &cfg);
         dojo.check_auth().await?;
+        dojo.validate_schema().await?;
 
         // Reference entities don't reliably honour the server-side `name` filter
         // (DRF ignores unknown filter params), so match the name client-side.

@@ -22,6 +22,7 @@ pub struct DojoClient {
     token: SecretString,
     max_attempts: u32,
     max_pages: u32,
+    page_size: u32,
     /// §3 V3_FEATURE_LOCATIONS mode: legacy endpoint writes are deprecated.
     /// Auto-detected on the first 403 from endpoints/; endpoint association
     /// then degrades to a no-op for the rest of the process lifetime.
@@ -177,6 +178,66 @@ fn endpoint_matches(v: &Value, host: &str, product_id: i64) -> bool {
         && references_id(v, "product", product_id)
 }
 
+type Contract = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str]);
+
+const CONTRACTS: &[Contract] = &[
+    ("product_types", &["name"], &["name"], &[]),
+    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["active", "name", "description", "tags", "business_criticality"]),
+    ("engagements", &["name", "product"], &["name", "product", "target_start", "target_end", "status"], &[]),
+    ("tests", &["engagement", "title"], &["title", "test_type", "engagement", "environment", "target_start", "target_end"], &[]),
+    ("test_types", &["name"], &["name"], &[]),
+    ("development_environments", &["name"], &["name"], &[]),
+    ("endpoints", &["host", "product"], &["host", "product"], &["host"]),
+    ("findings", &["test", "unique_id_from_tool"], &["title", "description", "severity", "numerical_severity", "date", "unique_id_from_tool", "found_by", "static_finding", "dynamic_finding", "test", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "endpoints", "mitigation"], &["title", "description", "severity", "numerical_severity", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "endpoints", "mitigation"]),
+];
+
+fn resolve_ref<'a>(root: &'a Value, value: &'a Value) -> Option<&'a Value> {
+    value.get("$ref").and_then(Value::as_str)?.strip_prefix("#/")?.split('/').try_fold(root, |node, part| node.get(part.replace("~1", "/").replace("~0", "~")))
+}
+
+fn operation<'a>(schema: &'a Value, resource: &str, method: &str) -> Option<&'a Value> {
+    let collection = format!("/api/v2/{resource}/");
+    let item = format!("/api/v2/{resource}/{{");
+    schema.get("paths")?.as_object()?.iter().find(|(path, _)| {
+        if method == "patch" { path.contains(&item) && path.ends_with("}/") } else { path.ends_with(&collection) }
+    })?.1.get(method)
+}
+
+fn schema_fields(root: &Value, schema: &Value, out: &mut HashSet<String>) {
+    let schema = resolve_ref(root, schema).unwrap_or(schema);
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) { out.extend(properties.keys().cloned()); }
+    for keyword in ["allOf", "oneOf", "anyOf"] {
+        for part in schema.get(keyword).and_then(Value::as_array).into_iter().flatten() { schema_fields(root, part, out); }
+    }
+}
+
+fn request_fields(root: &Value, op: &Value) -> HashSet<String> {
+    let schema = op.get("requestBody").and_then(|v| resolve_ref(root, v).or(Some(v))).and_then(|v| v.get("content")).and_then(Value::as_object).and_then(|v| v.get("application/json").or_else(|| v.values().next())).and_then(|v| v.get("schema"));
+    let mut fields = HashSet::new();
+    if let Some(schema) = schema { schema_fields(root, schema, &mut fields); }
+    fields
+}
+
+fn query_parameters(root: &Value, op: &Value) -> HashSet<String> {
+    op.get("parameters").and_then(Value::as_array).into_iter().flatten().filter_map(|v| resolve_ref(root, v).or(Some(v))).filter(|v| v.get("in").and_then(Value::as_str) == Some("query")).filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+}
+
+fn validate_contracts(schema: &Value) -> Result<()> {
+    let mut errors = Vec::new();
+    for (resource, filters, post_fields, patch_fields) in CONTRACTS {
+        let Some(get) = operation(schema, resource, "get") else { errors.push(format!("GET /api/v2/{resource}/ missing")); continue };
+        let query = query_parameters(schema, get);
+        for filter in *filters { if !query.contains(*filter) { errors.push(format!("GET /api/v2/{resource}/ missing query filter '{filter}'")); } }
+        for (method, expected) in [("post", *post_fields), ("patch", *patch_fields)] {
+            if expected.is_empty() { continue; }
+            let Some(op) = operation(schema, resource, method) else { errors.push(format!("{} /api/v2/{resource}/ missing", method.to_uppercase())); continue };
+            let actual = request_fields(schema, op);
+            for field in expected { if !actual.contains(*field) { errors.push(format!("{} /api/v2/{resource}/ payload missing field '{field}'", method.to_uppercase())); } }
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(SyncError::Config(format!("DefectDojo OpenAPI contract incompatible:\n{}", errors.join("\n")))) }
+}
+
 impl DojoClient {
     pub fn new(http: Client, cfg: &Config) -> Self {
         DojoClient {
@@ -185,6 +246,7 @@ impl DojoClient {
             token: cfg.dd_api_token.clone(),
             max_attempts: cfg.http_max_attempts,
             max_pages: cfg.max_pages,
+            page_size: cfg.dd_page_size,
             locations_v3: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -217,6 +279,13 @@ impl DojoClient {
         self.get_json(&format!("{}?limit=1", self.url("product_types/")), "product_types").await.map(|_| ())
     }
 
+    /// Validate every query filter and request field used by this client
+    /// against the deployed DefectDojo schema before syncing (§3.2).
+    pub async fn validate_schema(&self) -> Result<()> {
+        let schema = self.get_json(&self.url("oa3/schema/"), "OpenAPI schema").await?;
+        validate_contracts(&schema)
+    }
+
     /// §3.4 DRF pagination: all pages consumed unless uniqueness contract holds.
     pub async fn list_all(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>> {
         let mut url = Url::parse(&self.url(path)).map_err(|e| SyncError::Protocol(format!("bad DefectDojo URL: {e}")))?;
@@ -225,7 +294,7 @@ impl DojoClient {
             for (k, v) in params {
                 qp.append_pair(k, v);
             }
-            qp.append_pair("limit", "100");
+            qp.append_pair("limit", &self.page_size.to_string());
         }
         let mut seen = HashSet::new();
         seen.insert(url.as_str().to_string());
@@ -431,6 +500,47 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn openapi_contract_validation_checks_filters_and_payloads() {
+        let mut paths = serde_json::Map::new();
+        let mut schemas = serde_json::Map::new();
+        for (resource, filters, post_fields, patch_fields) in CONTRACTS {
+            let parameters: Vec<Value> = filters.iter().map(|name| json!({"in": "query", "name": name})).collect();
+            let request = || json!({"requestBody": {"content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{resource}")}}}}});
+            paths.insert(format!("/api/v2/{resource}/"), json!({"get": {"parameters": parameters}, "post": request()}));
+            paths.insert(format!("/api/v2/{resource}/{{id}}/"), json!({"patch": request()}));
+            let properties: serde_json::Map<String, Value> = post_fields.iter().chain(patch_fields.iter()).map(|field| ((*field).to_string(), json!({}))).collect();
+            schemas.insert(resource.to_string(), json!({"properties": properties}));
+        }
+        let schema = json!({"paths": paths, "components": {"schemas": schemas}});
+        validate_contracts(&schema).unwrap();
+        let mut broken = schema;
+        broken["paths"]["/api/v2/findings/"]["get"]["parameters"] = json!([]);
+        let error = validate_contracts(&broken).unwrap_err().to_string();
+        assert!(error.contains("missing query filter 'test'"));
+        assert!(error.contains("missing query filter 'unique_id_from_tool'"));
+    }
+
+    #[tokio::test]
+    async fn list_all_uses_configured_page_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let size = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/v2/findings/?test=7&limit=321 "));
+            let body = r#"{"results":[],"next":null}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let mut vars = std::collections::HashMap::new();
+        for (key, value) in [("DEFENDER_TENANT_ID", "t"), ("DEFENDER_CLIENT_ID", "c"), ("DEFENDER_CLIENT_SECRET", "s"), ("DD_API_TOKEN", "token"), ("DD_PAGE_SIZE", "321")] { vars.insert(key.into(), value.into()); }
+        vars.insert("DD_URL".into(), format!("http://{addr}"));
+        let client = DojoClient::new(reqwest::Client::new(), &Config::from_map(&vars).unwrap());
+        assert!(client.find_findings_by_test(7).await.unwrap().is_empty());
+        server.join().unwrap();
+    }
 
     #[tokio::test]
     async fn create_finding_posts_without_repeating_the_completed_lookup() {

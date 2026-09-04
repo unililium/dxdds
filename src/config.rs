@@ -22,6 +22,7 @@ pub struct Config {
     pub dd_api_token: SecretString,
     pub dd_allow_insecure_http: bool,
     pub dd_ca_bundle_path: Option<PathBuf>,
+    pub dd_page_size: u32,
     pub product_type_name: String,
     pub product_description: String,
     pub engagement_name: String,
@@ -133,6 +134,7 @@ impl fmt::Debug for Config {
             .field("dd_url", &self.dd_url.as_str())
             .field("dd_api_token", &"[REDACTED]")
             .field("dd_allow_insecure_http", &self.dd_allow_insecure_http)
+            .field("dd_page_size", &self.dd_page_size)
             .field("interval_seconds", &self.interval_seconds)
             .field("max_lookback_hours", &self.max_lookback_hours)
             .field("cursor_overlap_seconds", &self.cursor_overlap_seconds)
@@ -208,6 +210,7 @@ impl Config {
 
         let machine_page_size = num(vars, "DEFENDER_MACHINE_PAGE_SIZE", 10000, 1, 10000, &mut errors) as u32;
         let vuln_page_size = num(vars, "DEFENDER_VULNERABILITY_PAGE_SIZE", 25000, 1, 200000, &mut errors) as u32;
+        let dd_page_size = num(vars, "DD_PAGE_SIZE", 1000, 1, 10000, &mut errors) as u32;
         let interval = num(vars, "SYNC_INTERVAL_SECONDS", 3600, 0, 31_536_000, &mut errors);
         let lookback = num(vars, "SYNC_DELTA_MAX_LOOKBACK_HOURS", 336, 1, 336, &mut errors);
         let overlap = num(vars, "SYNC_CURSOR_OVERLAP_SECONDS", 1, 0, 86400, &mut errors) as i64;
@@ -243,6 +246,7 @@ impl Config {
             dd_api_token: dd_token.unwrap(),
             dd_allow_insecure_http: allow_insecure,
             dd_ca_bundle_path: ca_bundle,
+            dd_page_size,
             product_type_name: str_or(vars, "DD_PRODUCT_TYPE_NAME", "Defender XDR"),
             product_description: str_or(vars, "DD_PRODUCT_DESCRIPTION", "Managed by Defender XDR sync"),
             engagement_name: str_or(vars, "DD_ENGAGEMENT_NAME", "Defender XDR Sync"),
@@ -295,6 +299,7 @@ mod tests {
         let cfg = Config::from_map(&base_vars()).unwrap();
         assert_eq!(cfg.machine_page_size, 10000);
         assert_eq!(cfg.vuln_page_size, 25000);
+        assert_eq!(cfg.dd_page_size, 1000);
         assert_eq!(cfg.max_lookback_hours, 336);
         assert!(cfg.run_baseline);
         assert_eq!(cfg.cursor_overlap_seconds, 1);
@@ -316,6 +321,8 @@ mod tests {
             ("DEFENDER_MACHINE_PAGE_SIZE", "0"),
             ("DEFENDER_MACHINE_PAGE_SIZE", "10001"),
             ("DEFENDER_VULNERABILITY_PAGE_SIZE", "200001"),
+            ("DD_PAGE_SIZE", "0"),
+            ("DD_PAGE_SIZE", "10001"),
             ("SYNC_DELTA_MAX_LOOKBACK_HOURS", "337"),
             ("SYNC_DELTA_MAX_LOOKBACK_HOURS", "0"),
             ("SYNC_MAX_PAGES", "0"),

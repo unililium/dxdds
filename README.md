@@ -24,6 +24,10 @@ DD_URL                           # e.g. https://dojo.example
 DD_API_TOKEN                     # or DD_API_TOKEN_FILE
 ```
 
+DefectDojo list requests use `DD_PAGE_SIZE` (default `1000`, range
+`1..=10000`). Startup fetches the deployed `/api/v2/oa3/schema/` and fails
+before syncing if required filters or request fields are missing.
+
 Run once:
 
 ```
