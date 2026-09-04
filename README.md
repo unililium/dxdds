@@ -1,4 +1,4 @@
-# dds
+# Defender XDR DefectDojo Sync (dxdds)
 
 Synchronises Defender XDR / Defender for Endpoint software-vulnerability
 occurrences into DefectDojo, keeping the vulnerability lifecycle in sync.
