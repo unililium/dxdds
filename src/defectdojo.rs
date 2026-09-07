@@ -23,10 +23,9 @@ pub struct DojoClient {
     max_attempts: u32,
     max_pages: u32,
     page_size: u32,
-    /// §3 V3_FEATURE_LOCATIONS mode: legacy endpoint writes are deprecated.
-    /// Auto-detected on the first 403 from endpoints/; endpoint association
-    /// then degrades to a no-op for the rest of the process lifetime.
-    pub locations_v3: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Enabled at startup only when the schema advertises the entire legacy
+    /// Endpoint contract, including associations on Finding POST and PATCH.
+    legacy_endpoints: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,13 +181,12 @@ type Contract = (&'static str, &'static [&'static str], &'static [&'static str],
 
 const CONTRACTS: &[Contract] = &[
     ("product_types", &["name"], &["name"], &[]),
-    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["active", "name", "description", "tags", "business_criticality"]),
+    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["name", "description", "tags", "business_criticality"]),
     ("engagements", &["name", "product"], &["name", "product", "target_start", "target_end", "status"], &[]),
     ("tests", &["engagement", "title"], &["title", "test_type", "engagement", "environment", "target_start", "target_end"], &[]),
     ("test_types", &["name"], &["name"], &[]),
-    ("development_environments", &["name"], &["name"], &[]),
-    ("endpoints", &["host", "product"], &["host", "product"], &["host"]),
-    ("findings", &["test", "unique_id_from_tool"], &["title", "description", "severity", "numerical_severity", "date", "unique_id_from_tool", "found_by", "static_finding", "dynamic_finding", "test", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "endpoints", "mitigation"], &["title", "description", "severity", "numerical_severity", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "endpoints", "mitigation"]),
+    ("development_environments", &[], &["name"], &[]),
+    ("findings", &["test", "unique_id_from_tool"], &["title", "description", "severity", "numerical_severity", "date", "unique_id_from_tool", "found_by", "static_finding", "dynamic_finding", "test", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "mitigation"], &["title", "description", "severity", "numerical_severity", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "mitigation"]),
 ];
 
 fn resolve_ref<'a>(root: &'a Value, value: &'a Value) -> Option<&'a Value> {
@@ -222,6 +220,28 @@ fn query_parameters(root: &Value, op: &Value) -> HashSet<String> {
     op.get("parameters").and_then(Value::as_array).into_iter().flatten().filter_map(|v| resolve_ref(root, v).or(Some(v))).filter(|v| v.get("in").and_then(Value::as_str) == Some("query")).filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string)).collect()
 }
 
+/// Legacy Endpoints are optional as a whole. A read-only compatibility API or
+/// a missing Finding association field selects no-Endpoint mode, not an error.
+fn supports_legacy_endpoints(schema: &Value) -> bool {
+    let Some(get) = operation(schema, "endpoints", "get") else {
+        return false;
+    };
+    let query = query_parameters(schema, get);
+    let writes: &[(&str, &str, &[&str])] = &[
+        ("endpoints", "post", &["host", "product"]),
+        ("endpoints", "patch", &["host"]),
+        ("findings", "post", &["endpoints"]),
+        ("findings", "patch", &["endpoints"]),
+    ];
+    ["host", "product"].iter().all(|field| query.contains(*field))
+        && writes.iter().all(|(resource, method, expected)| {
+            operation(schema, resource, method).is_some_and(|op| {
+                let fields = request_fields(schema, op);
+                expected.iter().all(|field| fields.contains(*field))
+            })
+        })
+}
+
 fn validate_contracts(schema: &Value) -> Result<()> {
     let mut errors = Vec::new();
     for (resource, filters, post_fields, patch_fields) in CONTRACTS {
@@ -247,7 +267,7 @@ impl DojoClient {
             max_attempts: cfg.http_max_attempts,
             max_pages: cfg.max_pages,
             page_size: cfg.dd_page_size,
-            locations_v3: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            legacy_endpoints: false,
         }
     }
 
@@ -279,11 +299,21 @@ impl DojoClient {
         self.get_json(&format!("{}?limit=1", self.url("product_types/")), "product_types").await.map(|_| ())
     }
 
-    /// Validate every query filter and request field used by this client
-    /// against the deployed DefectDojo schema before syncing (§3.2).
-    pub async fn validate_schema(&self) -> Result<()> {
+    /// Validate mandatory contracts and select optional Endpoint support before
+    /// provisioning. Permission failures later are errors, not feature detection.
+    pub async fn validate_schema(&mut self) -> Result<()> {
         let schema = self.get_json(&self.url("oa3/schema/"), "OpenAPI schema").await?;
-        validate_contracts(&schema)
+        validate_contracts(&schema)?;
+        self.legacy_endpoints = supports_legacy_endpoints(&schema);
+        if !self.legacy_endpoints {
+            warn!("Legacy Endpoint integration disabled by schema: skipping Endpoint writes and Finding endpoint associations; Locations integration is deferred");
+        }
+        Ok(())
+    }
+
+    /// Ignore even pre-existing mapping IDs when Endpoint integration is off.
+    pub fn endpoint_id(&self, stored: Option<i64>) -> Option<i64> {
+        stored.filter(|_| self.legacy_endpoints)
     }
 
     /// §3.4 DRF pagination: all pages consumed unless uniqueness contract holds.
@@ -418,48 +448,25 @@ impl DojoClient {
         Ok(())
     }
 
-    async fn create_endpoint_inner<F>(
-        &self,
-        host: &str,
-        product_id: i64,
-        owned: &F,
-    ) -> Result<i64>
-    where
-        F: Fn(&Value) -> bool,
-    {
-        let params = vec![("host", host.to_string()), ("product", product_id.to_string())];
-        let body = json!({ "host": host, "product": product_id });
-        self.lookup_or_create("endpoint", "endpoints/", &params, &body, owned)
-            .await
-    }
-
-    /// Resolve-or-create a legacy Endpoint (host+product). On a V3_FEATURE_LOCATIONS
-    /// deployment `POST endpoints/` returns 403; in that case the endpoint
-    /// association degrades to a no-op (display metadata, §3.8). Returns the
-    /// endpoint id when available, otherwise None.
+    /// Resolve-or-create only when startup confirmed legacy Endpoint support.
     pub async fn create_endpoint(&self, host: &str, product_id: i64) -> Result<Option<i64>> {
-        if self
-            .locations_v3
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.legacy_endpoints {
             return Ok(None);
         }
-        let owned = |v: &Value| endpoint_matches(v, host, product_id);
-        match self.create_endpoint_inner(host, product_id, &owned).await {
-            Ok(id) => Ok(Some(id)),
-            Err(SyncError::Forbidden(_)) => {
-                warn!("DefectDojo V3_FEATURE_LOCATIONS is enabled: legacy endpoint writes are disabled.");
-                warn!("Host->Endpoint association will be skipped; Findings are still tracked per machine via the Test/Product hierarchy.");
-                warn!("Full V3 Locations wiring (url/location_products/location_findings) requires the target Pro OpenAPI schema (SPEC.md §3.2).");
-                self.locations_v3.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        let params = [("host", host.to_string()), ("product", product_id.to_string())];
+        let body = json!({ "host": host, "product": product_id });
+        self.lookup_or_create("endpoint", "endpoints/", &params, &body, |v| {
+            endpoint_matches(v, host, product_id)
+        })
+        .await
+        .map(Some)
     }
 
-    /// §7.5 rename: patch the legacy endpoint host. No-op when no endpoint id (V3).
+    /// §7.5 rename: no-op in no-Endpoint mode, including old stored IDs.
     pub async fn patch_endpoint_host(&self, endpoint_id: i64, host: &str) -> Result<()> {
+        if !self.legacy_endpoints {
+            return Ok(());
+        }
         self.patch(&format!("endpoints/{}/", endpoint_id), &json!({ "host": host })).await
     }
 
@@ -500,6 +507,93 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    fn deployed_schema() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/defectdojo-3.1.101.json")).unwrap()
+    }
+
+    /// Synthetic legacy variant; the deployed fixture itself stays unchanged.
+    fn legacy_schema() -> Value {
+        let mut schema = deployed_schema();
+        schema["paths"]["/api/v2/endpoints/"]["post"] = json!({
+            "requestBody": {"content": {"application/json": {"schema": {
+                "properties": {"host": {"type":"string"}, "product": {"type":"integer"}}
+            }}}}
+        });
+        schema["paths"]["/api/v2/endpoints/{id}/"]["patch"] = json!({
+            "requestBody": {"content": {"application/json": {"schema": {
+                "properties": {"host": {"type":"string"}}
+            }}}}
+        });
+        schema["components"]["schemas"]["FindingCreateRequest"]["properties"]["endpoints"] =
+            json!({"type":"array", "items":{"type":"integer"}});
+        schema
+    }
+
+    #[test]
+    fn deployed_schema_allows_sync_without_legacy_endpoints() {
+        let schema = deployed_schema();
+        validate_contracts(&schema).unwrap();
+        assert!(!supports_legacy_endpoints(&schema));
+        // Required Finding fields remain strict, even with optional Endpoints off.
+        for model in ["FindingCreateRequest", "PatchedFindingRequest"] {
+            let mut broken = schema.clone();
+            broken["components"]["schemas"][model]["properties"].as_object_mut().unwrap().remove("active");
+            assert!(validate_contracts(&broken).unwrap_err().to_string().contains("missing field 'active'"));
+        }
+    }
+
+    #[test]
+    fn endpoint_support_requires_both_writes_and_both_finding_associations() {
+        let schema = legacy_schema();
+        validate_contracts(&schema).unwrap();
+        assert!(supports_legacy_endpoints(&schema));
+        for (path, method) in [("/api/v2/endpoints/", "post"), ("/api/v2/endpoints/{id}/", "patch")] {
+            let mut partial = schema.clone();
+            partial["paths"][path].as_object_mut().unwrap().remove(method);
+            assert!(!supports_legacy_endpoints(&partial));
+        }
+        for model in ["FindingCreateRequest", "PatchedFindingRequest"] {
+            let mut partial = schema.clone();
+            partial["components"]["schemas"][model]["properties"].as_object_mut().unwrap().remove("endpoints");
+            assert!(!supports_legacy_endpoints(&partial));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_schema_selects_endpoint_mode_for_all_clones() {
+        for (schema, enabled) in [(deployed_schema(), false), (legacy_schema(), true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let size = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/v2/oa3/schema/ "));
+                let body = schema.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let vars = std::collections::HashMap::from([
+                ("DEFENDER_TENANT_ID".into(), "t".into()),
+                ("DEFENDER_CLIENT_ID".into(), "c".into()),
+                ("DEFENDER_CLIENT_SECRET".into(), "s".into()),
+                ("DD_API_TOKEN".into(), "token".into()),
+                ("HTTP_MAX_ATTEMPTS".into(), "1".into()),
+                ("DD_URL".into(), format!("http://{addr}")),
+            ]);
+            let http = Client::builder().timeout(std::time::Duration::from_secs(3)).build().unwrap();
+            let mut client = DojoClient::new(http, &Config::from_map(&vars).unwrap());
+            assert_eq!(client.endpoint_id(Some(99)), None); // safe before validation
+            client.validate_schema().await.unwrap();
+            server.join().unwrap(); // any further HTTP request would fail
+            let clone = client.clone();
+            assert_eq!(clone.endpoint_id(Some(99)), enabled.then_some(99));
+            if !enabled {
+                assert_eq!(clone.create_endpoint("host", 1).await.unwrap(), None);
+                clone.patch_endpoint_host(99, "renamed-host").await.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn openapi_contract_validation_checks_filters_and_payloads() {
@@ -589,7 +683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoint_403_enables_locations_v3_without_matching_body_text() {
+    async fn endpoint_403_is_an_error_when_schema_advertises_support() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -614,10 +708,11 @@ mod tests {
         }
         vars.insert("DD_URL".into(), format!("http://{addr}"));
         let cfg = crate::config::Config::from_map(&vars).unwrap();
-        let client = DojoClient::new(reqwest::Client::new(), &cfg);
+        let mut client = DojoClient::new(reqwest::Client::new(), &cfg);
+        client.legacy_endpoints = true;
 
-        assert_eq!(client.create_endpoint("host", 7).await.unwrap(), None);
-        assert!(client.locations_v3.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(matches!(client.create_endpoint("host", 7).await, Err(SyncError::Forbidden(_))));
+        assert!(client.legacy_endpoints);
         server.join().unwrap();
     }
 

@@ -26,7 +26,10 @@ DD_API_TOKEN                     # or DD_API_TOKEN_FILE
 
 DefectDojo list requests use `DD_PAGE_SIZE` (default `1000`, range
 `1..=10000`). Startup fetches the deployed `/api/v2/oa3/schema/` and fails
-before syncing if required filters or request fields are missing.
+before syncing if mandatory filters or request fields are missing. Legacy Endpoint
+support is optional and selected from the schema before provisioning; unsupported
+Endpoint APIs do not block the core sync. Development environments are listed
+without a `name` filter and matched client-side across all pages.
 
 Run once:
 
@@ -51,6 +54,29 @@ cargo run --release
 
 The Assets phase synchronizes metadata from every eligible Defender machine to
 its DefectDojo Product, both when the Product is created and on later runs.
+
+### Device activity (not Product business lifecycle)
+
+Product `active` and `lifecycle` are **never written**. Inactivity, exclusion, or
+communication problems do not automatically retire a Product.
+
+* Eligible machines have `Defender inventory status: Active` in their managed
+  Product description and no local `deactivated_at` timestamp.
+* Only after a complete successful inventory, mapped machines outside the active
+  set receive `Defender inventory status: Inactive (outside active inventory)`;
+  their remaining last-known description metadata is retained and SQLite records
+  the deactivation time.
+* Returning machines reuse their Product/Engagement/Test and clear the local
+  timestamp. Existing inactive mappings are reconciled too, without resetting
+  their original timestamp. Unchanged descriptions are not PATCHed.
+* The status line is replaced rather than appended repeatedly; descriptions are
+  UTF-8 safely capped at 4000 bytes with status and ownership ahead of other
+  metadata. A failed status PATCH does not commit a local status transition.
+
+Findings remain governed by vulnerability events. Asset summary
+`deactivated`/`reactivated` counts refer to **local inventory-status transitions**,
+not Product retirement or lifecycle changes. Existing SQLite files require no
+new migration for this policy.
 
 ### Tags
 
@@ -123,7 +149,14 @@ Pure logic + state store: identity hashing, host sanitisation (UTF-8-safe),
 the lifecycle state machine (DECIDE), RBAC-move grouping, cursor math,
 staleness, health-status eligibility, exploit verification, pagination-link
 validation, retry classification, config validation, SQLite migrations and
-atomic watermark commits (`cargo test`, 34 tests).
+atomic watermark commits (`cargo test`).
+
+Compatibility regression tests use the reduced captured schema at
+`tests/fixtures/defectdojo-3.1.101.json`, plus a synthetic legacy variant. They
+cover mandatory versus optional contracts, stale Endpoint IDs, paginated
+environment lookup, inactivity/return, description idempotency, and failure paths.
+Schema compatibility was checked against the deployed API version **3.1.101**;
+this is not a claim of live write testing or support for every release.
 
 Behavioural acceptance tests that require live Defender/DefectDojo
 connectivity (§11 items 37–43, 48, 53, 58 network paths) are exercised by the
@@ -133,18 +166,18 @@ release.
 
 ## Notes / spec conformance
 
-* **DefectDojo V3_FEATURE_LOCATIONS.** When the target DefectDojo has the
-  Locations feature enabled, legacy `POST /api/v2/endpoints/` is deprecated
-  (HTTP 403). The sync auto-detects this once per process and degrades the
-  Endpoint association to a no-op: no Endpoint is created/renamed, and the
-  `endpoints` field is omitted from Finding payloads. Findings are still
-  tracked per machine via the Product/Engagement/Test hierarchy and their
-  `unique_id_from_tool`; the machine hostname is preserved in the Product and
-  Finding descriptions. Full V3 Locations wiring (`url` + `location_products`
-  + `location_findings`) is not implemented because the deployed OpenAPI
-  schema does not expose the Location id from the URL response; implement it
-  against your Pro instance's schema per SPEC.md §3.2 if you need the
-  Finding↔Location link.
+* **Optional legacy Endpoints; Locations deferred.** Startup enables legacy
+  Endpoint integration only when the schema advertises the required Endpoint
+  GET filters, POST/PATCH fields, and `endpoints` on **both** Finding POST and
+  PATCH. Read-only compatibility routes or missing association fields select
+  no-Endpoint mode and emit a warning. No Endpoint is created/renamed, and
+  `endpoints` is omitted from Finding payloads—even if SQLite still contains
+  old Endpoint IDs. Those IDs are retained but unused in this mode. A 403 after
+  advertised support remains an error, not feature detection.
+  Findings are still tracked per machine via Product/Engagement/Test and
+  `unique_id_from_tool`; hostname metadata stays in descriptions. Full V3
+  Locations wiring is deferred. URL IDs and Location IDs must not be assumed
+  interchangeable; verify association behaviour before adding it.
 
 * `pageSize` (never `$top`) for vulnerability exports; `$top` only for
   `/api/machines` with max 10000.

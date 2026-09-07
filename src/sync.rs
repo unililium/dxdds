@@ -122,6 +122,7 @@ enum MachineResolution {
 const CONCURRENCY: usize = 8;
 /// DefectDojo `Finding.file_path` max_length.
 const FILE_PATH_MAX: usize = 4000;
+const PRODUCT_DESCRIPTION_MAX: usize = 4000;
 
 /// Pure device-id resolution decision. Unknown and inactive devices skip the
 /// row so one offboarded machine's lingering data cannot block the import.
@@ -157,6 +158,26 @@ fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality
         patch.insert("business_criticality".into(), json!(criticality));
     }
     Value::Object(patch)
+}
+
+/// The sync owns this line, not the Product's business lifecycle. Keep status
+/// and ownership ahead of display metadata when enforcing the API length limit.
+fn product_inventory_description(description: &str, active: bool) -> String {
+    const PREFIX: &str = "Defender inventory status: ";
+    let mut lines: Vec<_> = description
+        .lines()
+        .filter(|line| !line.starts_with(PREFIX))
+        .collect();
+    lines.sort_by_key(|line| !line.starts_with("MachineId: ["));
+    let metadata = lines.join("\n");
+    let status = if active {
+        "Active"
+    } else {
+        "Inactive (outside active inventory)"
+    };
+    let description = format!("{PREFIX}{status}\n{metadata}");
+    // Reserve the final newline so truncation stays idempotent on replay.
+    format!("{}\n", domain::truncate_utf8(&description, PRODUCT_DESCRIPTION_MAX - 1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,10 +224,16 @@ fn test_matches(v: &Value, title: &str, engagement_id: i64, test_type_id: i64) -
 
 async fn ensure_named(dojo: &DojoClient, label: &str, path: &str, name: &str) -> Result<i64> {
     let n = name.to_string();
+    // This collection advertises pagination only, not server-side name filtering.
+    let params = if path == "development_environments/" {
+        Vec::new()
+    } else {
+        vec![("name", n.clone())]
+    };
     dojo.lookup_or_create(
         label,
         path,
-        &[("name", n.clone())],
+        &params,
         &json!({ "name": n.clone() }),
         move |v| {
             v.get("name")
@@ -226,7 +253,7 @@ impl App {
         let defender = DefenderClient::new(http.clone(), &cfg);
         defender.check_access().await?;
 
-        let dojo = DojoClient::new(http, &cfg);
+        let mut dojo = DojoClient::new(http, &cfg);
         dojo.check_auth().await?;
         dojo.validate_schema().await?;
 
@@ -388,6 +415,16 @@ impl App {
 
     async fn assets_phase(&self, run_id: &str) -> Result<(AssetsSummary, HashSet<String>)> {
         let machines = self.defender.fetch_machines().await?;
+        self.sync_inventory(run_id, &machines).await
+    }
+
+    /// Reconcile only a fully fetched inventory; a fetch/pagination failure
+    /// above must never enter the inactive-device sweep.
+    async fn sync_inventory(
+        &self,
+        run_id: &str,
+        machines: &[Machine],
+    ) -> Result<(AssetsSummary, HashSet<String>)> {
         let mut s = AssetsSummary {
             seen: machines.len(),
             ..Default::default()
@@ -402,7 +439,7 @@ impl App {
             .map(|m| m.id.to_lowercase())
             .collect();
         let mut eligible: Vec<Machine> = Vec::new();
-        for m in &machines {
+        for m in machines {
             if m.excluded() {
                 s.excluded += 1;
                 debug!(phase = "assets", machine = %domain::source_hash12(&m.id), "machine skipped (excluded)");
@@ -431,7 +468,11 @@ impl App {
         let mut first_err = None;
         while let Some(res) = tasks.join_next().await {
             match res {
-                Ok(Ok(())) => s.synced += 1,
+                Ok(Ok((renamed, reactivated))) => {
+                    s.synced += 1;
+                    s.renamed += u64::from(renamed);
+                    s.reactivated += u64::from(reactivated);
+                }
                 Ok(Err(e)) => {
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -453,18 +494,35 @@ impl App {
         }
         // §7.4 deactivation sweep only after a fully successful inventory fetch +
         // page termination. Unreachable here if any machine/remote op failed.
-        for mm in self.state.machines_to_deactivate(run_id)? {
+        for mm in self.state.machines_outside_snapshot(run_id)? {
+            s.deactivated += u64::from(self.mark_machine_inactive(&mm).await?);
+        }
+        Ok((s, inventory))
+    }
+
+    /// Only called after a complete successful inventory. Repair descriptions
+    /// of already-inactive mappings too, without resetting their original time.
+    async fn mark_machine_inactive(&self, mm: &MachineMapping) -> Result<bool> {
+        let product = self.dojo.get_product(mm.product_id).await?;
+        let current = product
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SyncError::Protocol("product missing description".into()))?;
+        let description = product_inventory_description(current, false);
+        if current != description {
             self.dojo
                 .patch(
                     &format!("products/{}/", mm.product_id),
-                    &json!({ "active": false }),
+                    &json!({ "description": description }),
                 )
                 .await?;
+        }
+        let changed = mm.deactivated_at.is_none();
+        if changed {
             self.state
                 .machine_set_deactivated(&mm.machine_id, Some(Utc::now()))?;
-            s.deactivated += 1;
         }
-        Ok((s, inventory))
+        Ok(changed)
     }
 
     /// §3.6 product resolution. Identity is the machine-id ownership marker in
@@ -542,7 +600,7 @@ impl App {
             .await
     }
 
-    async fn sync_machine(&self, m: &Machine, snapshot: &str) -> Result<()> {
+    async fn sync_machine(&self, m: &Machine, snapshot: &str) -> Result<(bool, bool)> {
         let orig = m.hostname().map(str::to_string);
         let sanitised = domain::sanitize_hostname(orig.as_deref().unwrap_or(""), &m.id);
         let display = domain::display_name(orig.as_deref(), &m.id);
@@ -562,6 +620,7 @@ impl App {
                 managed_by: m.managed_by.as_deref(),
             },
         );
+        let desc = product_inventory_description(&desc, true);
 
         match self.state.machine_get(&m.id)? {
             Some(mut mm) => {
@@ -580,17 +639,9 @@ impl App {
                         .patch(&format!("products/{}/", mm.product_id), &patch)
                         .await?;
                 }
-                // §7.6 reactivation of a returning device.
-                if mm.deactivated_at.is_some() {
-                    self.dojo
-                        .patch(
-                            &format!("products/{}/", mm.product_id),
-                            &json!({ "active": true }),
-                        )
-                        .await?;
-                    self.state.machine_set_deactivated(&m.id, None)?;
-                    mm.deactivated_at = None;
-                }
+                // §7.6: only the managed description and local state change.
+                // Never send Product active/lifecycle or retire an unhealthy host.
+                let reactivated = mm.deactivated_at.is_some();
                 // §7.5 rename.
                 if renamed {
                     if let Some(eid) = mm.endpoint_id {
@@ -604,6 +655,7 @@ impl App {
                 mm.snapshot = Some(snapshot.to_string());
                 mm.deactivated_at = None;
                 self.state.machine_upsert(&mm)?;
+                Ok((renamed, reactivated))
             }
             None => {
                 // §3.6 new machine: ownership-marker filter prevents adoption of
@@ -677,9 +729,9 @@ impl App {
                     snapshot: Some(snapshot.to_string()),
                     deactivated_at: None,
                 })?;
+                Ok((false, false))
             }
         }
-        Ok(())
     }
 
     // --------------------------------------------------------- baseline
@@ -1145,7 +1197,7 @@ impl App {
             known_exploited: verified,
             file_path: file_path_value(row),
             test_id: machine.test_id,
-            endpoint_id: machine.endpoint_id,
+            endpoint_id: self.dojo.endpoint_id(machine.endpoint_id),
             test_type_id: self.test_type_id,
         }
     }
@@ -1450,6 +1502,183 @@ mod tests {
             snapshot: None,
             deactivated_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn environment_lookup_does_not_send_name_filter() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET", r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#),
+            ("GET", r#"{"results":[{"id":2,"name":"Development"}],"next":null}"#),
+        ]);
+        let app = test_app(&base);
+        let id = ensure_named(&app.dojo, "environment", "development_environments/", "Development")
+            .await.unwrap();
+        assert_eq!(id, 2);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| !r.contains("name=")));
+    }
+
+    #[test]
+    fn findings_omit_stored_endpoint_ids_when_integration_is_disabled() {
+        let (base, _) = spawn_scripted_dojo(vec![]);
+        let app = test_app(&base);
+        let mut machine = mm("m1");
+        machine.endpoint_id = Some(99); // mapping from an older deployment
+        let row: VulnRow = serde_json::from_value(json!({"deviceId":"m1"})).unwrap();
+        let p = app.build_payload(&row, &row.occurrence().unwrap(), &machine, Utc::now(), None);
+        for body in [
+            defectdojo::create_body(&p),
+            defectdojo::refresh_body(&p, false),
+            defectdojo::refresh_body(&p, true),
+            defectdojo::exceptioned_refresh_body(&p),
+        ] {
+            assert!(body.get("endpoints").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn returning_machine_changes_description_not_product_lifecycle() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET", r#"{"id":1,"description":"old metadata","lifecycle":"construction"}"#),
+            ("PATCH", "{}"),
+        ]);
+        let app = test_app(&base);
+        let mut mapping = mm("m1");
+        mapping.original_hostname = Some("old-host".into());
+        mapping.endpoint_id = Some(99); // rename must not PATCH this legacy ID
+        mapping.deactivated_at = Some(Utc::now());
+        app.state.machine_upsert(&mapping).unwrap();
+        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
+        let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        assert_eq!(summary.reactivated, 1);
+        assert_eq!(summary.renamed, 1);
+        let requests = log.lock().unwrap();
+        let patches: Vec<Value> = requests.iter().filter(|r| r.starts_with("PATCH "))
+            .map(|r| serde_json::from_str(r.split_once('\n').unwrap().1).unwrap()).collect();
+        assert_eq!(requests.len(), 2); // Product GET + PATCH; no Endpoint request
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0]["name"], "host");
+        assert!(patches[0].get("active").is_none());
+        assert!(patches[0].get("lifecycle").is_none());
+        assert!(patches[0]["description"].as_str().unwrap().contains("Defender inventory status: Active"));
+        let saved = app.state.machine_get("m1").unwrap().unwrap();
+        assert!(saved.deactivated_at.is_none());
+        assert_eq!(saved.snapshot.as_deref(), Some("snapshot"));
+    }
+
+    #[tokio::test]
+    async fn missing_excluded_and_unhealthy_devices_only_change_managed_status() {
+        for source in [
+            None,
+            Some(json!({"id":"m1", "healthStatus":"Inactive"})),
+            Some(json!({"id":"m1", "healthStatus":"ImpairedCommunication"})),
+            Some(json!({"id":"m1", "healthStatus":"Active", "isExcluded":true})),
+        ] {
+            let (base, log) = spawn_scripted_dojo(vec![
+                ("GET", r#"{"id":1,"description":"existing metadata","lifecycle":"production"}"#),
+                ("PATCH", "{}"),
+            ]);
+            let app = test_app(&base);
+            app.state.machine_upsert(&mm("m1")).unwrap();
+            let machines: Vec<Machine> = source.into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+            let (summary, _) = app.sync_inventory("snapshot", &machines).await.unwrap();
+            assert_eq!(summary.deactivated, 1);
+            assert_eq!(summary.synced, 0);
+            let saved = app.state.machine_get("m1").unwrap().unwrap();
+            assert!(saved.deactivated_at.is_some());
+            assert_eq!(saved.product_id, 1);
+            assert_eq!(saved.test_id, 1);
+            let requests = log.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            assert_eq!(patch, json!({"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}));
+        }
+    }
+
+    #[tokio::test]
+    async fn inactive_description_is_repaired_once_without_resetting_timestamp() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET", r#"{"id":1,"description":"existing metadata"}"#),
+            ("PATCH", "{}"),
+            ("GET", r#"{"id":1,"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}"#),
+        ]);
+        let app = test_app(&base);
+        let mut mapping = mm("m1");
+        let old_time = domain::parse_source_ts("2026-01-01T00:00:00Z").unwrap();
+        mapping.deactivated_at = Some(old_time);
+        app.state.machine_upsert(&mapping).unwrap();
+        for snapshot in ["first", "second"] {
+            let (summary, _) = app.sync_inventory(snapshot, &[]).await.unwrap();
+            assert_eq!(summary.deactivated, 0);
+        }
+        assert_eq!(app.state.machine_get("m1").unwrap().unwrap().deactivated_at, Some(old_time));
+        assert_eq!(log.lock().unwrap().len(), 3); // no repeated PATCH
+    }
+
+    #[tokio::test]
+    async fn failed_status_patch_does_not_mark_machine_inactive() {
+        // Server closes after GET: the subsequent PATCH fails without retries.
+        let (base, _) = spawn_scripted_dojo(vec![("GET", r#"{"description":"old"}"#)]);
+        let app = test_app(&base);
+        app.state.machine_upsert(&mm("m1")).unwrap();
+        assert!(app.sync_inventory("snapshot", &[]).await.is_err());
+        assert!(app.state.machine_get("m1").unwrap().unwrap().deactivated_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_eligible_machine_sync_prevents_inactive_sweep() {
+        let (base, log) = spawn_scripted_dojo(vec![("GET", r#"{"description":"old"}"#)]);
+        let app = test_app(&base);
+        for id in ["m1", "missing"] {
+            app.state.machine_upsert(&mm(id)).unwrap();
+        }
+        let machine: Machine = serde_json::from_value(json!({"id":"m1"})).unwrap();
+        assert!(app.sync_inventory("snapshot", &[machine]).await.is_err());
+        assert!(app.state.machine_get("missing").unwrap().unwrap().deactivated_at.is_none());
+        assert_eq!(log.lock().unwrap().len(), 1); // sweep never fetched missing Product
+    }
+
+    #[tokio::test]
+    async fn new_machine_has_managed_status_and_no_endpoint_requests() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET products", r#"{"results":[],"next":null}"#),
+            ("GET products", r#"{"results":[],"next":null}"#),
+            ("POST products", r#"{"id":1}"#),
+            ("GET engagements", r#"{"results":[],"next":null}"#),
+            ("POST engagements", r#"{"id":2}"#),
+            ("GET tests", r#"{"results":[],"next":null}"#),
+            ("POST tests", r#"{"id":3}"#),
+        ]);
+        let app = test_app(&base);
+        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
+        let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        assert_eq!(summary.synced, 1);
+        let mapping = app.state.machine_get("m1").unwrap().unwrap();
+        assert_eq!(mapping.endpoint_id, None);
+        assert_eq!(mapping.test_id, 3);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 7);
+        let body: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
+        assert!(body["description"].as_str().unwrap().starts_with("Defender inventory status: Active\n"));
+        assert!(body.get("active").is_none());
+        assert!(body.get("lifecycle").is_none());
+    }
+
+    #[test]
+    fn inventory_status_description_is_idempotent_and_bounded() {
+        let original = "MachineId: m1\nHostname: host\n";
+        let active = product_inventory_description(original, true);
+        assert_eq!(product_inventory_description(&active, true), active);
+        let inactive = product_inventory_description(&active, false);
+        assert_eq!(inactive.matches("Defender inventory status:").count(), 1);
+        assert!(inactive.ends_with(original));
+        assert_eq!(product_inventory_description(&inactive, true), active);
+        let marker = domain::ownership_marker("m1");
+        let long = product_inventory_description(&format!("{}\n{marker}\n", "é".repeat(4000)), false);
+        assert!(long.len() <= PRODUCT_DESCRIPTION_MAX);
+        assert!(long.contains(&marker)); // truncation must not remove ownership
+        assert_eq!(product_inventory_description(&long, false), long);
     }
 
     #[test]
@@ -1850,12 +2079,12 @@ mod tests {
     // ---- unified pipeline (apply_occurrence) ---------------------------------
 
     /// Scripted mock: answers each connection in script order with the canned
-    /// body (POST → 201, everything else → 200). Returns (base url, request log
-    /// of "METHOD path" lines). An empty script exits the thread immediately.
+    /// body (POST → 201, everything else → 200). Returns the base URL and a log
+    /// of request lines + bodies (no headers). An empty script exits immediately.
     fn spawn_scripted_dojo(
         script: Vec<(&'static str, &'static str)>,
     ) -> (url::Url, Arc<Mutex<Vec<String>>>) {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1864,16 +2093,29 @@ mod tests {
         std::thread::spawn(move || {
             for (_, body) in script {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut req = [0; 8192];
-                let n = stream.read(&mut req).unwrap();
-                let head = String::from_utf8_lossy(&req[..n]);
-                let line = head.split("\r\n").next().unwrap_or("").to_string();
-                log2.lock().unwrap().push(line.clone());
-                let (status, payload) = if line.starts_with("POST ") {
-                    ("201 Created", body)
-                } else {
-                    ("200 OK", body)
-                };
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                    if header == "\r\n" { break; }
+                    if let Some((key, value)) = header.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                drop(reader);
+                log2.lock().unwrap().push(format!("{line}\n{}", String::from_utf8(request_body).unwrap()));
+                let status = if line.starts_with("POST ") { "201 Created" } else { "200 OK" };
+                // A stable placeholder lets scripts supply paginated links.
+                let payload = body.replace("http://mock", &format!("http://{addr}"));
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1894,9 +2136,11 @@ mod tests {
         vars.insert("DEFENDER_CLIENT_SECRET".to_string(), "s".to_string());
         vars.insert("DD_URL".to_string(), dojo_base.as_str().to_string());
         vars.insert("DD_API_TOKEN".to_string(), "token".to_string());
+        vars.insert("HTTP_MAX_ATTEMPTS".into(), "1".into());
         let cfg = Config::from_map(&vars).unwrap();
         let state = State::open_in_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3)).build().unwrap();
         App {
             defender: DefenderClient::new(http.clone(), &cfg),
             dojo: DojoClient::new(http, &cfg),

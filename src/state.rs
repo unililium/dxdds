@@ -345,16 +345,16 @@ impl State {
         Ok(())
     }
 
-    /// §7.4 sweep candidates: mapped, active, not marked in this snapshot.
-    pub fn machines_to_deactivate(&self, snapshot: &str) -> Result<Vec<MachineMapping>> {
+    /// §7.4 sweep candidates include already-inactive mappings so their managed
+    /// descriptions can be reconciled after upgrades or interrupted runs.
+    pub fn machines_outside_snapshot(&self, snapshot: &str) -> Result<Vec<MachineMapping>> {
         let conn = self.conn.lock().expect("state mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT machine_id, product_id, engagement_id, test_id, endpoint_id,
                     original_hostname, sanitised_hostname, os_platform, os_version,
                     last_inventory_snapshot_id, deactivated_at
              FROM machine_mapping
-             WHERE deactivated_at IS NULL
-               AND (last_inventory_snapshot_id IS NULL OR last_inventory_snapshot_id != ?1)
+             WHERE last_inventory_snapshot_id IS NULL OR last_inventory_snapshot_id != ?1
              ORDER BY machine_id",
         )?;
         let rows = stmt.query_map(params![snapshot], row_to_machine)?;
@@ -672,12 +672,14 @@ mod tests {
             .unwrap();
         s.machine_upsert(&machine("m2", Some("snap2"), None))
             .unwrap();
-        s.machine_upsert(&machine("m3", Some("snap1"), Some(ts(1))))
+        s.machine_upsert(&machine("m3", Some("old-snapshot"), Some(ts(1))))
             .unwrap();
 
-        let stale = s.machines_to_deactivate("snap1").unwrap();
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].machine_id, "m2"); // m3 already deactivated stays out
+        let stale = s.machines_outside_snapshot("snap1").unwrap();
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[0].machine_id, "m2");
+        assert_eq!(stale[1].machine_id, "m3"); // repair legacy inactive descriptions too
+        assert_eq!(stale[1].deactivated_at, Some(ts(1)));
     }
 
     #[test]

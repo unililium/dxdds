@@ -1,6 +1,6 @@
 # Defender XDR → DefectDojo Sync — Implementation Specification
 
-**Version:** 2.0  
+**Version:** 2.1  
 **Target implementation:** Rust  
 **Status:** Normative implementation specification  
 
@@ -42,7 +42,7 @@ The service MUST:
 The synchroniser MUST:
 
 - import eligible Defender machines as DefectDojo Products;
-- associate one Engagement, one Test, and one Endpoint with each mapped Product;
+- associate one Engagement and one Test with each mapped Product, plus an Endpoint only when the deployed schema supports the complete legacy Endpoint contract (§3.2);
 - import each unique vulnerability occurrence as a Finding;
 - refresh Finding metadata when Defender reports an update;
 - mitigate a Finding when Defender reports it fixed;
@@ -71,7 +71,7 @@ A run consists of the following phases:
 3. **Delta** — retrieve and apply changes since the persisted cursor.
 4. **Finalise** — atomically persist phase state and emit summaries.
 
-The Assets phase MUST complete before Baseline or Delta so that every vulnerability row can resolve its machine, Test, and Endpoint.
+The Assets phase MUST complete before Baseline or Delta so that every vulnerability row can resolve its machine, Test, and optional Endpoint.
 
 ## 1.4 Bootstrap sequence
 
@@ -177,8 +177,9 @@ For the initial request:
 
 Machines are fetched with `$filter=isExcluded eq false` (OData); clients MUST additionally skip
 any machine whose `isExcluded` is true even if a tenant ignores the filter. Excluded machines are
-not part of the inventory: their existing Products are deactivated by the §7.4 sweep and
-re-created on reappearance.
+not part of the active inventory: the §7.4 sweep marks their existing mappings and managed
+Product descriptions inactive. Their existing identities are reused on reappearance; Products
+are not retired, deleted, or re-created.
 
 For subsequent pages, follow `@odata.nextLink` without reconstructing its query or re-appending `pageSize`, `$top`, `sinceTime`, or skip-token parameters.
 
@@ -288,6 +289,30 @@ The implementation MUST:
 
 Fields described below are normative for this project, but their JSON representation MUST follow the target instance's OpenAPI schema. In particular, verify `vulnerability_ids`, `found_by`, and `numerical_severity`.
 
+Startup MUST validate mandatory contracts and select optional legacy Endpoint support before
+provisioning or cloning clients for parallel work. Enable Endpoint integration only when:
+
+- Endpoint GET advertises `host` and `product` filters;
+- Endpoint POST accepts `host` and `product`;
+- Endpoint PATCH accepts `host`;
+- Finding POST and PATCH each accept `endpoints` (checked independently).
+
+If any of these optional capabilities is absent, warn once at startup and use no-Endpoint
+mode: no Endpoint creation or rename requests, and no `endpoints` field in any Finding
+payload, even when SQLite contains an old Endpoint ID. Retain those IDs in state without
+using them in this mode. A 403 when support was advertised MUST remain a permission/API
+error; it MUST NOT be interpreted as feature detection. Full Locations integration is deferred.
+
+Product `active` is not part of the required contract; Product `active` and `lifecycle` are
+never written (§7.6). Development-environment lookup MUST omit the unsupported `name`
+query parameter, consume all pages, and match the name client-side.
+
+The reduced captured fixture `tests/fixtures/defectdojo-3.1.101.json` covers the deployed
+API schema version 3.1.101. It preserves the relevant request-schema references and
+POST/PATCH differences rather than generating them from client expectations. Synthetic
+legacy variants test capability selection; this does not claim live write compatibility
+with every DefectDojo release.
+
 ## 3.3 Endpoints
 
 The service uses:
@@ -303,6 +328,7 @@ The service uses:
 /api/v2/findings/
 ```
 
+`/api/v2/endpoints/` is used only in legacy Endpoint mode (§3.2).
 Paths MUST retain trailing slashes. A response with HTML when JSON was expected MUST be treated as a protocol/configuration error and MUST NOT be deserialised as JSON.
 
 ## 3.4 DRF pagination safety
@@ -356,7 +382,7 @@ Product Type: configured DD_PRODUCT_TYPE_NAME (default "Defender XDR")
     Engagement: configured shared name, scoped to Product
       Test: configured shared name/type, scoped to Engagement
         Findings: vulnerability occurrences for that machine
-    Endpoint: sanitised hostname
+    Endpoint: sanitised hostname (only in legacy Endpoint mode)
 ```
 
 `osPlatform` is metadata, not the Product Type. This avoids moving Products when the operating system classification changes.
@@ -466,7 +492,7 @@ The hash form avoids length, delimiter, and unsafe-character issues. Changing th
 | `component_name` | `softwareName` |
 | `component_version` | `softwareVersion` |
 | `vulnerability_ids` | CVE object list when present; empty/omitted otherwise |
-| `endpoints` | Machine Endpoint ID |
+| `endpoints` | Machine Endpoint ID only in legacy Endpoint mode; omitted otherwise |
 | `verified` | Derived by §4.3 unless manual-exception preservation forbids updating it |
 | `active` | Lifecycle-controlled |
 | `is_mitigated` | Lifecycle-controlled |
@@ -499,8 +525,11 @@ Product description SHOULD include:
 - OS platform, `version`, OS build, OS version and architecture;
 - last seen time;
 - onboarding, health and managed-by status where present;
-- synchroniser ownership marker.
+- synchroniser ownership marker;
+- the sync-owned `Defender inventory status: ` line (§7.6).
 
+Descriptions are capped at 4000 bytes on a UTF-8 boundary. The status and ownership
+marker precede other metadata so truncation does not remove machine ownership.
 It MUST NOT include host evidence paths or secrets.
 
 ---
@@ -729,7 +758,8 @@ The Defender machine property is `healthStatus`, not `healthState`.
 - any explicit non-Active value, including `Inactive` or `ImpairedCommunication` → not part of the active set.
 
 Machines with `isExcluded=true` are never imported, regardless of `healthStatus`; the §7.4 sweep
-may deactivate their existing Products.
+may mark their existing mappings and managed Product descriptions inactive, without changing
+Product business lifecycle.
 
 The raw status SHOULD still be retained as product metadata for mapped devices.
 
@@ -744,7 +774,9 @@ At phase start, generate `inventory_snapshot_id`. Every eligible machine process
 - no page cap or repeated link is encountered;
 - all eligible machines are synchronised;
 
-may the service deactivate mapped machines not marked in the current snapshot.
+may the service mark mapped machines outside the snapshot inactive in SQLite and their
+managed Product descriptions. Already-inactive mappings MUST also be reconciled so upgrades
+or interrupted runs cannot leave stale descriptions; preserve their original deactivation time.
 
 Any inventory failure MUST skip the deactivation sweep.
 
@@ -755,7 +787,7 @@ An optional mass-deactivation safety threshold MAY abort the sweep when the acti
 For the same machine ID with a changed hostname:
 
 - PATCH Product name;
-- PATCH Endpoint host;
+- PATCH Endpoint host only in legacy Endpoint mode;
 - update original and sanitised host in state;
 - retain Product, Engagement, Test, Finding, and Endpoint identities.
 
@@ -763,14 +795,29 @@ No duplicate Product or Endpoint may be created.
 
 ## 7.6 Offboard and re-onboard
 
+Product business lifecycle is operator-managed. The sync MUST NOT send Product `active`
+or `lifecycle` fields on creation, inactivity, or return. In particular, temporary
+`ImpairedCommunication` does not mean the Product should be retired.
+
 After a complete snapshot:
 
-- mapped machine absent from the active set → PATCH Product `active=false`, set `deactivated_at`;
-- returning machine → PATCH Product `active=true`, clear `deactivated_at`.
+- mapped machine outside the active set → set the managed description line to
+  `Defender inventory status: Inactive (outside active inventory)` and set
+  `deactivated_at` if it was not already set;
+- eligible/returning machine → set the line to `Defender inventory status: Active`,
+  refresh eligible-machine metadata, and clear `deactivated_at` when present.
 
-Findings are retained for audit. Finding lifecycle remains controlled by Delta.
+The status line MUST be replaced, not duplicated. On inactivity, preserve the remaining
+last-known metadata, subject to the description length limit. Skip unchanged description
+PATCHes. Persist a status transition only after the required remote operations succeed;
+a failed PATCH MUST NOT mark the machine inactive locally. No schema migration is needed:
+`deactivated_at` continues to represent local inventory status, not Product retirement.
 
-Repeated deactivation/reactivation PATCHes SHOULD be avoided when remote/local state already matches.
+Findings and Product/Engagement/Test identities are retained. Finding lifecycle remains
+controlled by vulnerability events, independently of device activity.
+
+Summary `deactivated`/`reactivated` counters describe local inventory-status transitions,
+not changes to Product business lifecycle.
 
 ## 7.7 Metadata refresh
 
@@ -1083,10 +1130,10 @@ The implementation is complete only when all tests below are demonstrably satisf
 26. `healthStatus=Inactive` → skipped.
 27. Missing `healthStatus` → eligible.
 28. Implementation does not incorrectly expect `healthState`.
-29. Rename PATCHes Product and Endpoint without creating duplicates.
+29. Rename PATCHes Product and, only in legacy Endpoint mode, Endpoint without creating duplicates.
 30. OS change updates metadata without moving/duplicating the Product.
-31. Missing machine after a complete snapshot deactivates Product; Findings remain.
-32. Returning machine reactivates Product and clears deactivation time.
+31. Missing machine after a complete snapshot updates the managed Product description and local deactivation time; Product lifecycle and Findings remain untouched.
+32. Returning machine restores the Active description and clears local deactivation time without writing Product `active` or `lifecycle`.
 33. Existing Product with matching name but no machine mapping is not adopted.
 34. Unmapped `deviceId` is skipped even when its hostname matches a mapped machine.
 35. Empty/invalid hostname produces deterministic fallback.
@@ -1133,7 +1180,13 @@ The implementation is complete only when all tests below are demonstrably satisf
 64. Tokens, secrets, raw vulnerability rows, paths, and authorisation headers never appear in logs.
 65. Unicode truncation/sanitisation never panics and always returns valid UTF-8.
 66. Metric labels contain no high-cardinality device/vulnerability identifiers.
-67. `isExcluded=true` machines are never imported; the sweep may deactivate their Products.
+67. `isExcluded=true` machines are never imported; the sweep may mark their existing mappings/descriptions inactive, never retire their Products.
+68. Captured API 3.1.101 schema passes mandatory validation and selects no-Endpoint mode before provisioning.
+69. No-Endpoint mode skips creation/rename and omits Finding associations even with old mapped Endpoint IDs.
+70. Environment lookup follows pagination without a `name` query filter and matches names locally.
+71. Missing mandatory Finding fields still fail validation; Endpoint mode requires all optional write/association capabilities.
+72. Already-inactive mappings gain a missing status description without resetting their timestamp or repeating unchanged PATCHes.
+73. Failed eligible-machine synchronization prevents the inactive sweep; failed inactive-description PATCH leaves local status unchanged.
 
 ---
 
@@ -1224,7 +1277,7 @@ CREATE TABLE machine_mapping (
     product_id INTEGER NOT NULL,
     engagement_id INTEGER NOT NULL,
     test_id INTEGER NOT NULL,
-    endpoint_id INTEGER NOT NULL,
+    endpoint_id INTEGER,
     original_hostname TEXT,
     sanitised_hostname TEXT NOT NULL,
     os_platform TEXT,
