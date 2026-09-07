@@ -336,8 +336,8 @@ pub fn exploit_verified(available: Option<bool>, level: Option<&str>) -> (bool, 
         None => (false, false),
         Some("noexploit" | "none" | "unknown" | "unproven") => (false, false),
         Some(
-            "exploitverified" | "exploited" | "exploitpublic" | "public" | "exploitactive"
-            | "active" | "inthewild" | "exploitinthewild",
+            "exploitisverified" | "exploited" | "exploitpublic" | "public"
+            | "exploitactive" | "active" | "inthewild" | "exploitinthewild",
         ) => (true, false),
         Some(_) => (false, true),
     }
