@@ -505,9 +505,7 @@ impl DojoClient {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use crate::test_support::{spawn_scripted_dojo, test_config, test_http};
 
     fn deployed_schema() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/defectdojo-3.1.101.json")).unwrap()
@@ -578,29 +576,15 @@ mod tests {
     #[tokio::test]
     async fn startup_schema_selects_endpoint_mode_for_all_clones() {
         for (schema, enabled) in [(with_sla_schema(deployed_schema()), false), (legacy_schema(), true)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 4096];
-                let size = stream.read(&mut request).unwrap();
-                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/v2/oa3/schema/ "));
-                let body = schema.to_string();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            });
-            let vars = std::collections::HashMap::from([
-                ("DEFENDER_TENANT_ID".into(), "t".into()),
-                ("DEFENDER_CLIENT_ID".into(), "c".into()),
-                ("DEFENDER_CLIENT_SECRET".into(), "s".into()),
-                ("DD_API_TOKEN".into(), "token".into()),
-                ("HTTP_MAX_ATTEMPTS".into(), "1".into()),
-                ("DD_URL".into(), format!("http://{addr}")),
-            ]);
-            let http = Client::builder().timeout(std::time::Duration::from_secs(3)).build().unwrap();
-            let mut client = DojoClient::new(http, &Config::from_map(&vars).unwrap());
+            let (base, log) = spawn_scripted_dojo(vec![(200, &schema.to_string())]);
+            let mut client = DojoClient::new(test_http(), &test_config(&base));
             assert_eq!(client.endpoint_id(Some(99)), None); // safe before validation
             client.validate_schema().await.unwrap();
-            server.join().unwrap(); // any further HTTP request would fail
+            {
+                let requests = log.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert!(requests[0].starts_with("GET /api/v2/oa3/schema/ "));
+            }
             let clone = client.clone();
             assert_eq!(clone.endpoint_id(Some(99)), enabled.then_some(99));
             if !enabled {
@@ -633,102 +617,42 @@ mod tests {
 
     #[tokio::test]
     async fn list_all_uses_configured_page_size() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let size = stream.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/v2/findings/?test=7&limit=321 "));
-            let body = r#"{"results":[],"next":null}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-        });
-        let mut vars = std::collections::HashMap::new();
-        for (key, value) in [("DEFENDER_TENANT_ID", "t"), ("DEFENDER_CLIENT_ID", "c"), ("DEFENDER_CLIENT_SECRET", "s"), ("DD_API_TOKEN", "token"), ("DD_PAGE_SIZE", "321")] { vars.insert(key.into(), value.into()); }
-        vars.insert("DD_URL".into(), format!("http://{addr}"));
-        let client = DojoClient::new(reqwest::Client::new(), &Config::from_map(&vars).unwrap());
+        let (base, log) = spawn_scripted_dojo(vec![(200, r#"{"results":[],"next":null}"#)]);
+        let mut cfg = test_config(&base);
+        cfg.dd_page_size = 321;
+        let client = DojoClient::new(test_http(), &cfg);
         assert!(client.find_findings_by_test(7).await.unwrap().is_empty());
-        server.join().unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/v2/findings/?test=7&limit=321 "));
     }
 
     #[tokio::test]
     async fn create_finding_posts_without_repeating_the_completed_lookup() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&methods);
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let size = stream.read(&mut request).unwrap();
-            let method = String::from_utf8_lossy(&request[..size])
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .to_string();
-            seen.lock().unwrap().push(method.clone());
-            let body = if method == "POST" {
-                r#"{"id":42}"#
-            } else {
-                r#"{"results":[{"id":99,"test":7,"unique_id_from_tool":"k1"}],"next":null}"#
-            };
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        });
-        let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        vars.insert("DEFENDER_TENANT_ID".into(), "t".into());
-        vars.insert("DEFENDER_CLIENT_ID".into(), "c".into());
-        vars.insert("DEFENDER_CLIENT_SECRET".into(), "s".into());
-        vars.insert("DD_URL".into(), base.as_str().into());
-        vars.insert("DD_API_TOKEN".into(), "token".into());
-        let cfg = crate::config::Config::from_map(&vars).unwrap();
-        let client = DojoClient::new(reqwest::Client::new(), &cfg);
-
+        let (base, log) = spawn_scripted_dojo(vec![(201, r#"{"id":42}"#)]);
+        let client = DojoClient::new(test_http(), &test_config(&base));
         let id = client.create_finding(7, "k1", &json!({"test": 7})).await.unwrap();
-        server.join().unwrap();
-
         assert_eq!(id, 42);
-        assert_eq!(*methods.lock().unwrap(), ["POST"]);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /api/v2/findings/ "));
     }
 
     #[tokio::test]
     async fn endpoint_403_is_an_error_when_schema_advertises_support() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for response in [
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"results\":[],\"next\":null}",
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 4096];
-                let _ = stream.read(&mut request).unwrap();
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-        });
-        let mut vars = std::collections::HashMap::new();
-        for (key, value) in [
-            ("DEFENDER_TENANT_ID", "t"),
-            ("DEFENDER_CLIENT_ID", "c"),
-            ("DEFENDER_CLIENT_SECRET", "s"),
-            ("DD_API_TOKEN", "token"),
-        ] {
-            vars.insert(key.into(), value.into());
-        }
-        vars.insert("DD_URL".into(), format!("http://{addr}"));
-        let cfg = crate::config::Config::from_map(&vars).unwrap();
-        let mut client = DojoClient::new(reqwest::Client::new(), &cfg);
+        let (base, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"results":[],"next":null}"#),
+            (403, ""),
+        ]);
+        let mut client = DojoClient::new(test_http(), &test_config(&base));
         client.legacy_endpoints = true;
 
         assert!(matches!(client.create_endpoint("host", 7).await, Err(SyncError::Forbidden(_))));
         assert!(client.legacy_endpoints);
-        server.join().unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /api/v2/endpoints/?"));
+        assert!(requests[1].starts_with("POST /api/v2/endpoints/ "));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde_json::json;
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -14,7 +15,7 @@ use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFindin
 use crate::defender::{DefenderClient, Machine, VulnRow};
 use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status};
 use crate::error::{safe_code, Result, SyncError};
-use crate::state::{MachineMapping, State, Watermark};
+use crate::state::{FindingMapping, MachineMapping, State, Watermark};
 use crate::sla::{self, SlaConfig};
 
 #[derive(Clone)]
@@ -136,7 +137,7 @@ fn decide_resolution(mapped: Option<MachineMapping>, in_inventory: bool) -> Mach
     }
 }
 
-fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality: Option<&str>) -> Value {
+fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality: Option<&str>) -> Map<String, Value> {
     let mut patch = serde_json::Map::new();
     let mut tags: Vec<String> = current
         .get("tags")
@@ -159,7 +160,41 @@ fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality
     {
         patch.insert("business_criticality".into(), json!(criticality));
     }
-    Value::Object(patch)
+    patch
+}
+
+fn product_patch(
+    current: &Value,
+    tags: &[String],
+    criticality: Option<&str>,
+    sla_id: Option<i64>,
+    description: &str,
+) -> Map<String, Value> {
+    let mut patch = product_metadata_patch(current, tags, criticality);
+    patch.extend(sla::product_patch(current, sla_id));
+    if current.get("description").and_then(Value::as_str) != Some(description) {
+        patch.insert("description".into(), json!(description));
+    }
+    patch
+}
+
+/// Collect results, cancelling and draining every sibling before returning an error.
+async fn collect_tasks<T: 'static>(mut tasks: JoinSet<Result<T>>, phase: &str) -> Result<Vec<T>> {
+    let mut results = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result
+            .map_err(|e| SyncError::Abort(format!("{phase} task panicked: {e}")))
+            .and_then(|result| result)
+        {
+            Ok(value) => results.push(value),
+            Err(error) => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(error);
+            }
+        }
+    }
+    Ok(results)
 }
 
 /// The sync owns this line, not the Product's business lifecycle. Keep status
@@ -470,32 +505,10 @@ impl App {
                 app.sync_machine(&m, &run_id).await
             });
         }
-        let mut first_err = None;
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(Ok((renamed, reactivated))) => {
-                    s.synced += 1;
-                    s.renamed += u64::from(renamed);
-                    s.reactivated += u64::from(reactivated);
-                }
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                        tasks.abort_all();
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::Abort(format!(
-                            "machine task panicked: {e}"
-                        )));
-                        tasks.abort_all();
-                    }
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
+        for (renamed, reactivated) in collect_tasks(tasks, "machine").await? {
+            s.synced += 1;
+            s.renamed += u64::from(renamed);
+            s.reactivated += u64::from(reactivated);
         }
         // §7.4 deactivation sweep only after a fully successful inventory fetch +
         // page termination. Unreachable here if any machine/remote op failed.
@@ -522,15 +535,12 @@ impl App {
             Some(m) => m.criticality(),
             None => product.get("business_criticality").and_then(Value::as_str),
         };
-        let mut patch = product_metadata_patch(&product, &[], criticality);
-        let sla_patch = sla::product_patch(&product, sla::mapped_id(&self.sla_mappings, criticality));
-        let fields = patch.as_object_mut().expect("metadata patch is an object");
-        fields.extend(sla_patch.as_object().unwrap().clone());
-        if current != description {
-            fields.insert("description".into(), json!(description));
-        }
-        if !fields.is_empty() {
-            self.dojo.patch(&format!("products/{}/", mm.product_id), &patch).await?;
+        let patch = product_patch(
+            &product, &[], criticality,
+            sla::mapped_id(&self.sla_mappings, criticality), &description,
+        );
+        if !patch.is_empty() {
+            self.dojo.patch(&format!("products/{}/", mm.product_id), &Value::Object(patch)).await?;
         }
         let changed = mm.deactivated_at.is_none();
         if changed {
@@ -640,20 +650,17 @@ impl App {
         match self.state.machine_get(&m.id)? {
             Some(mut mm) => {
                 let product = self.dojo.get_product(mm.product_id).await?;
-                let mut patch = product_metadata_patch(&product, &m.tags(), m.criticality());
-                let sla_patch = sla::product_patch(&product, sla::mapped_id(&self.sla_mappings, m.criticality()));
-                let fields = patch.as_object_mut().expect("metadata patch is an object");
-                fields.extend(sla_patch.as_object().unwrap().clone());
-                if product.get("description").and_then(Value::as_str) != Some(desc.as_str()) {
-                    fields.insert("description".into(), json!(desc));
-                }
+                let mut patch = product_patch(
+                    &product, &m.tags(), m.criticality(),
+                    sla::mapped_id(&self.sla_mappings, m.criticality()), &desc,
+                );
                 let renamed = mm.original_hostname.as_deref() != orig.as_deref();
                 if renamed {
-                    fields.insert("name".into(), json!(display));
+                    patch.insert("name".into(), json!(display));
                 }
-                if !fields.is_empty() {
+                if !patch.is_empty() {
                     self.dojo
-                        .patch(&format!("products/{}/", mm.product_id), &patch)
+                        .patch(&format!("products/{}/", mm.product_id), &Value::Object(patch))
                         .await?;
                 }
                 // §7.6: only the managed description and local state change.
@@ -766,25 +773,22 @@ impl App {
         let rows = self.defender.fetch_baseline().await?;
         let groups = group_baseline_rows(&rows)?;
         let rows = std::sync::Arc::new(rows);
-        let inventory = std::sync::Arc::new(inventory.clone());
-        let mappings = std::sync::Arc::new(mappings.clone());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (_machine_key, indices) in groups {
+        let mut tasks = JoinSet::new();
+        for (machine_key, indices) in groups {
             let app = self.clone();
             let rows = rows.clone();
-            let inventory = inventory.clone();
-            let mappings = mappings.clone();
+            let machine = self.resolve_machine(&machine_key, inventory, mappings);
             let sem = sem.clone();
             tasks.spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore closed");
                 let mut local = BaselineSummary::default();
-                let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+                let mut cache = None;
                 let mut pending = PendingFindings::default();
                 for &i in &indices {
                     let row = &rows[i];
                     let occ = row.occurrence().expect("grouped row validated");
-                    let machine = match app.resolve_machine(&occ.machine_id, &inventory, &mappings) {
+                    let machine = match &machine {
                         MachineResolution::Mapped(mm) => mm,
                         MachineResolution::Skip(reason) => {
                             local.skipped += 1;
@@ -798,9 +802,8 @@ impl App {
                             &occ,
                             Status::New,
                             None,
-                            None,
-                            &machine,
-                            &mut caches,
+                            machine,
+                            &mut cache,
                             &mut pending,
                             now,
                         )
@@ -830,28 +833,8 @@ impl App {
             });
         }
         let mut s = BaselineSummary::default();
-        let mut first_err = None;
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(Ok(local)) => s.merge(local),
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                        tasks.abort_all();
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::Abort(format!(
-                            "baseline task panicked: {e}"
-                        )));
-                        tasks.abort_all();
-                    }
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
+        for local in collect_tasks(tasks, "baseline").await? {
+            s.merge(local);
         }
         Ok(s)
     }
@@ -882,17 +865,14 @@ impl App {
             invalid: invalid_rows,
             ..Default::default()
         };
-        let groups = partition_resolved_events(resolved, &rows)?;
+        let groups = partition_resolved_events(resolved, &rows);
         let rows = std::sync::Arc::new(rows);
-        let inventory = std::sync::Arc::new(inventory.clone());
-        let mappings = std::sync::Arc::new(mappings.clone());
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (_machine_key, events) in groups {
+        let mut tasks = JoinSet::new();
+        for (machine_key, events) in groups {
             let app = self.clone();
             let rows = rows.clone();
-            let inventory = inventory.clone();
-            let mappings = mappings.clone();
+            let machine = self.resolve_machine(&machine_key, inventory, mappings);
             let sem = sem.clone();
             tasks.spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore closed");
@@ -900,12 +880,12 @@ impl App {
                 let mut watermarks: Vec<Watermark> = Vec::new();
                 let mut max_ts: Option<DateTime<Utc>> = None;
                 // §3.4 batching: one Findings fetch per machine (test), matched in memory.
-                let mut caches: HashMap<i64, FindingCache> = HashMap::new();
+                let mut cache = None;
                 let mut pending = PendingFindings::default();
                 for rev in &events {
                     let row = &rows[rev.event_index];
                     let occ = row.occurrence().expect("event validated");
-                    let machine = match app.resolve_machine(&occ.machine_id, &inventory, &mappings) {
+                    let machine = match &machine {
                         MachineResolution::Mapped(mm) => mm,
                         MachineResolution::Skip(reason) => {
                             local.skipped += 1;
@@ -918,10 +898,9 @@ impl App {
                             row,
                             &occ,
                             rev.status,
-                            Some(rev.tuple.0),
                             Some(&rev.tuple),
-                            &machine,
-                            &mut caches,
+                            machine,
+                            &mut cache,
                             &mut pending,
                             now,
                         )
@@ -965,35 +944,10 @@ impl App {
         }
         let mut all_watermarks: Vec<Watermark> = Vec::new();
         let mut max_ts: Option<DateTime<Utc>> = None;
-        let mut first_err = None;
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(Ok((local, wms, ts))) => {
-                    s.merge(local);
-                    all_watermarks.extend(wms);
-                    max_ts = match (max_ts, ts) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                        tasks.abort_all();
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::Abort(format!(
-                            "delta task panicked: {e}"
-                        )));
-                        tasks.abort_all();
-                    }
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
+        for (local, watermarks, ts) in collect_tasks(tasks, "delta").await? {
+            s.merge(local);
+            all_watermarks.extend(watermarks);
+            max_ts = max_ts.max(ts);
         }
         all_watermarks.sort_by(|a, b| a.tuple.cmp(&b.tuple));
 
@@ -1012,33 +966,28 @@ impl App {
         row: &VulnRow,
         occ: &Occurrence,
         status: Status,
-        event_ts: Option<DateTime<Utc>>,
         tuple: Option<&EventTuple>,
         machine: &MachineMapping,
-        caches: &mut HashMap<i64, FindingCache>,
+        cache: &mut Option<FindingCache>,
         pending: &mut PendingFindings,
         now: DateTime<Utc>,
     ) -> Result<EventOutcome> {
-        if let (Some(t), Some(w)) = (
-            tuple,
-            self.state.finding_get(&occ.key())?.and_then(|m| m.last_event),
-        ) {
-            if domain::is_stale(t, &w) {
+        let stored = self.state.finding_get(&occ.key())?;
+        if let (Some(t), Some(w)) = (tuple, stored.as_ref().and_then(|m| m.last_event.as_ref())) {
+            if domain::is_stale(t, w) {
                 return Ok(EventOutcome::Dedup);
             }
         }
 
-        // One paginated fetch per machine; subsequent events hit the in-memory cache.
-        let cache = match caches.entry(machine.test_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let fs = self.dojo.find_findings_by_test(machine.test_id).await?;
-                e.insert(FindingCache::from_findings(fs))
-            }
-        };
+        // Lazy so a machine with only stale events makes no HTTP requests.
+        if cache.is_none() {
+            let findings = self.dojo.find_findings_by_test(machine.test_id).await?;
+            *cache = Some(FindingCache::from_findings(findings));
+        }
+        let cache = cache.as_mut().expect("cache initialized");
 
-        let payload = self.build_payload(row, occ, machine, now, event_ts);
-        let remote = self.resolve_remote_batched(occ, cache, pending).await?;
+        let payload = self.build_payload(row, occ, machine, now, tuple.map(|t| t.0));
+        let remote = self.resolve_remote_batched(occ, stored.as_ref(), cache, pending).await?;
         let state = remote_state(&remote);
 
         match domain::decide(status, state) {
@@ -1051,17 +1000,13 @@ impl App {
                         &defectdojo::create_body(&payload),
                     )
                     .await?;
-                if let Some(c) = caches.get_mut(&machine.test_id) {
-                    let rf = RemoteFinding {
-                        id,
-                        active: true,
-                        mitigated: false,
-                        exceptioned: false,
-                        key: Some(payload.key.clone()),
-                    };
-                    c.by_id.insert(id, rf.clone());
-                    c.by_key.entry(payload.key.clone()).or_default().push(rf);
-                }
+                cache.insert(RemoteFinding {
+                    id,
+                    active: true,
+                    mitigated: false,
+                    exceptioned: false,
+                    key: Some(payload.key.clone()),
+                });
                 pending.push(payload.key, occ, Some(id));
                 Ok(EventOutcome::Created)
             }
@@ -1135,12 +1080,12 @@ impl App {
     async fn resolve_remote_batched(
         &self,
         occ: &Occurrence,
+        stored: Option<&FindingMapping>,
         cache: &FindingCache,
         pending: &mut PendingFindings,
     ) -> Result<Option<RemoteFinding>> {
         let key = occ.key();
-        let stored = self.state.finding_get(&key)?;
-        if let Some(fid) = stored.as_ref().and_then(|m| m.finding_id) {
+        if let Some(fid) = stored.and_then(|m| m.finding_id) {
             if let Some(f) = cache.by_id.get(&fid) {
                 return Ok(Some(f.clone()));
             }
@@ -1228,29 +1173,28 @@ impl App {
 /// machine per delta run; the delta phase resolves remote Findings from here
 /// instead of one `find_findings`/`get_finding` round trip per event.
 struct FindingCache {
-    by_key: HashMap<String, Vec<RemoteFinding>>,
+    by_key: HashMap<String, Vec<i64>>,
     by_id: HashMap<i64, RemoteFinding>,
 }
 
 impl FindingCache {
     fn from_findings(fs: Vec<RemoteFinding>) -> Self {
-        let mut by_key: HashMap<String, Vec<RemoteFinding>> = HashMap::new();
-        let mut by_id = HashMap::new();
-        for f in fs {
-            if let Some(k) = &f.key {
-                by_key.entry(k.clone()).or_default().push(f.clone());
-            }
-            by_id.insert(f.id, f);
+        let mut cache = Self { by_key: HashMap::new(), by_id: HashMap::new() };
+        for finding in fs {
+            cache.insert(finding);
         }
-        FindingCache { by_key, by_id }
+        cache
+    }
+
+    fn insert(&mut self, finding: RemoteFinding) {
+        if let Some(key) = &finding.key {
+            self.by_key.entry(key.clone()).or_default().push(finding.id);
+        }
+        self.by_id.insert(finding.id, finding);
     }
 
     fn set_lifecycle(&mut self, id: i64, active: bool, mitigated: bool) {
         if let Some(finding) = self.by_id.get_mut(&id) {
-            finding.active = active;
-            finding.mitigated = mitigated;
-        }
-        for finding in self.by_key.values_mut().flatten().filter(|f| f.id == id) {
             finding.active = active;
             finding.mitigated = mitigated;
         }
@@ -1260,7 +1204,7 @@ impl FindingCache {
     fn resolve_key(&self, key: &str) -> Result<Option<&RemoteFinding>> {
         match self.by_key.get(key).map(Vec::as_slice) {
             None | Some([]) => Ok(None),
-            Some([f]) => Ok(Some(f)),
+            Some([id]) => Ok(self.by_id.get(id)),
             Some(_) => Err(SyncError::Abort("ambiguous finding lookup for key".into())),
         }
     }
@@ -1342,8 +1286,8 @@ fn collect_events(rows: &[VulnRow]) -> (Vec<Event>, u64) {
 fn partition_resolved_events(
     resolved: Vec<ResolvedEvent>,
     rows: &[VulnRow],
-) -> Result<Vec<(String, Vec<ResolvedEvent>)>> {
-    let mut by_machine: HashMap<String, Vec<ResolvedEvent>> = HashMap::new();
+) -> Vec<(String, Vec<ResolvedEvent>)> {
+    let mut by_machine: BTreeMap<String, Vec<ResolvedEvent>> = BTreeMap::new();
     for rev in resolved {
         let occ = rows[rev.event_index]
             .occurrence()
@@ -1353,15 +1297,13 @@ fn partition_resolved_events(
             .or_default()
             .push(rev);
     }
-    let mut groups: Vec<(String, Vec<ResolvedEvent>)> = by_machine.into_iter().collect();
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(groups)
+    by_machine.into_iter().collect()
 }
 
 /// Group baseline rows by (lowercased) machine id; preserves the per-row abort
 /// on a missing deviceId (baseline treats it as a phase abort, unlike delta).
 fn group_baseline_rows(rows: &[VulnRow]) -> Result<Vec<(String, Vec<usize>)>> {
-    let mut by_machine: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_machine: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         let occ = row
             .occurrence()
@@ -1371,9 +1313,7 @@ fn group_baseline_rows(rows: &[VulnRow]) -> Result<Vec<(String, Vec<usize>)>> {
             .or_default()
             .push(i);
     }
-    let mut groups: Vec<(String, Vec<usize>)> = by_machine.into_iter().collect();
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(groups)
+    Ok(by_machine.into_iter().collect())
 }
 
 fn remote_state(remote: &Option<RemoteFinding>) -> FindingState {
@@ -1507,7 +1447,7 @@ fn file_path_value(row: &VulnRow) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use crate::test_support::{spawn_scripted_dojo, test_config, test_http};
 
     fn mm(id: &str) -> MachineMapping {
         MachineMapping {
@@ -1526,23 +1466,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_collection_returns_results_and_drains_failed_siblings() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { Ok(1) });
+        tasks.spawn(async { Ok(2) });
+        let mut values = collect_tasks(tasks, "test").await.unwrap();
+        values.sort();
+        assert_eq!(values, [1, 2]);
+
+        for panic in [false, true] {
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = semaphore.clone().acquire_owned().await.unwrap();
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move {
+                let _permit = permit;
+                std::future::pending::<Result<()>>().await
+            });
+            tasks.spawn(async move {
+                assert!(!panic, "test panic");
+                Err(SyncError::Abort("test failure".into()))
+            });
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(3), collect_tasks(tasks, "test"),
+            ).await.unwrap().unwrap_err();
+            assert!(matches!(error, SyncError::Abort(_)));
+            assert!(error.to_string().contains(if panic { "task panicked" } else { "test failure" }));
+            assert_eq!(semaphore.available_permits(), 1, "sibling must be dropped before return");
+        }
+    }
+
+    #[tokio::test]
     async fn sla_creation_precedes_new_device_sync_and_preserves_existing_settings() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET SLAs", r#"{"results":[{"id":90,"name":"Unrelated"}],"next":"http://mock/api/v2/sla_configurations/?offset=1"}"#),
-            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset","critical":999}],"next":null}"#),
-            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#),
-            ("POST SLA", r#"{"id":20}"#),
-            ("GET products", r#"{"results":[],"next":null}"#),
-            ("GET products", r#"{"results":[],"next":null}"#),
-            ("POST product", r#"{"id":1}"#),
-            ("PATCH product", "{}"),
-            ("GET engagements", r#"{"results":[],"next":null}"#),
-            ("POST engagement", r#"{"id":2}"#),
-            ("GET tests", r#"{"results":[],"next":null}"#),
-            ("POST test", r#"{"id":3}"#),
+            (200, r#"{"results":[{"id":90,"name":"Unrelated"}],"next":"http://mock/api/v2/sla_configurations/?offset=1"}"#),
+            (200, r#"{"results":[{"id":10,"name":"Critical Asset","critical":999}],"next":null}"#),
+            (200, r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#),
+            (201, r#"{"id":20}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":1}"#),
+            (200, "{}"),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":2}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":3}"#),
             // Re-resolving existing names must never edit settings, even if different.
-            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
-            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
+            (200, r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
+            (200, r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
         ]);
         let mut app = test_app(&base);
         let config = SlaConfig::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/SLA.config.yml"))).unwrap();
@@ -1572,8 +1542,8 @@ mod tests {
             Some(json!({"id":"m1", "deviceValue":"High", "isExcluded":true})),
         ] {
             let (base, log) = spawn_scripted_dojo(vec![
-                ("GET product", r#"{"id":1,"description":"old","business_criticality":"high","sla_configuration":99}"#),
-                ("PATCH product", "{}"),
+                (200, r#"{"id":1,"description":"old","business_criticality":"high","sla_configuration":99}"#),
+                (200, "{}"),
             ]);
             let mut app = test_app(&base);
             app.sla_mappings.insert("high".into(), 10);
@@ -1594,9 +1564,9 @@ mod tests {
     #[tokio::test]
     async fn inactive_device_uses_current_value_then_retains_it_when_absent() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET", r#"{"description":"old","business_criticality":"low","sla_configuration":20}"#),
-            ("PATCH", "{}"),
-            ("GET", r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#),
+            (200, r#"{"description":"old","business_criticality":"low","sla_configuration":20}"#),
+            (200, "{}"),
+            (200, r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#),
         ]);
         let mut app = test_app(&base);
         app.sla_mappings.extend([("high".into(), 10), ("low".into(), 20)]);
@@ -1614,8 +1584,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_current_value_does_not_use_stale_criticality_for_sla() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET", r#"{"description":"old","business_criticality":"high","sla_configuration":20}"#),
-            ("PATCH", "{}"),
+            (200, r#"{"description":"old","business_criticality":"high","sla_configuration":20}"#),
+            (200, "{}"),
         ]);
         let mut app = test_app(&base);
         app.sla_mappings.insert("high".into(), 10);
@@ -1630,8 +1600,8 @@ mod tests {
     #[tokio::test]
     async fn environment_lookup_does_not_send_name_filter() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET", r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#),
-            ("GET", r#"{"results":[{"id":2,"name":"Development"}],"next":null}"#),
+            (200, r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#),
+            (200, r#"{"results":[{"id":2,"name":"Development"}],"next":null}"#),
         ]);
         let app = test_app(&base);
         let id = ensure_named(&app.dojo, "environment", "development_environments/", "Development")
@@ -1663,8 +1633,8 @@ mod tests {
     #[tokio::test]
     async fn returning_machine_changes_description_not_product_lifecycle() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET", r#"{"id":1,"description":"old metadata","lifecycle":"construction"}"#),
-            ("PATCH", "{}"),
+            (200, r#"{"id":1,"description":"old metadata","lifecycle":"construction"}"#),
+            (200, "{}"),
         ]);
         let app = test_app(&base);
         let mut mapping = mm("m1");
@@ -1699,8 +1669,8 @@ mod tests {
             Some(json!({"id":"m1", "healthStatus":"Active", "isExcluded":true})),
         ] {
             let (base, log) = spawn_scripted_dojo(vec![
-                ("GET", r#"{"id":1,"description":"existing metadata","lifecycle":"production"}"#),
-                ("PATCH", "{}"),
+                (200, r#"{"id":1,"description":"existing metadata","lifecycle":"production"}"#),
+                (200, "{}"),
             ]);
             let app = test_app(&base);
             app.state.machine_upsert(&mm("m1")).unwrap();
@@ -1722,9 +1692,9 @@ mod tests {
     #[tokio::test]
     async fn inactive_description_is_repaired_once_without_resetting_timestamp() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET", r#"{"id":1,"description":"existing metadata"}"#),
-            ("PATCH", "{}"),
-            ("GET", r#"{"id":1,"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}"#),
+            (200, r#"{"id":1,"description":"existing metadata"}"#),
+            (200, "{}"),
+            (200, r#"{"id":1,"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}"#),
         ]);
         let app = test_app(&base);
         let mut mapping = mm("m1");
@@ -1742,7 +1712,7 @@ mod tests {
     #[tokio::test]
     async fn failed_status_patch_does_not_mark_machine_inactive() {
         // Server closes after GET: the subsequent PATCH fails without retries.
-        let (base, _) = spawn_scripted_dojo(vec![("GET", r#"{"description":"old"}"#)]);
+        let (base, _) = spawn_scripted_dojo(vec![(200, r#"{"description":"old"}"#)]);
         let app = test_app(&base);
         app.state.machine_upsert(&mm("m1")).unwrap();
         assert!(app.sync_inventory("snapshot", &[]).await.is_err());
@@ -1751,7 +1721,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_eligible_machine_sync_prevents_inactive_sweep() {
-        let (base, log) = spawn_scripted_dojo(vec![("GET", r#"{"description":"old"}"#)]);
+        let (base, log) = spawn_scripted_dojo(vec![(200, r#"{"description":"old"}"#)]);
         let app = test_app(&base);
         for id in ["m1", "missing"] {
             app.state.machine_upsert(&mm(id)).unwrap();
@@ -1765,13 +1735,13 @@ mod tests {
     #[tokio::test]
     async fn new_machine_has_managed_status_and_no_endpoint_requests() {
         let (base, log) = spawn_scripted_dojo(vec![
-            ("GET products", r#"{"results":[],"next":null}"#),
-            ("GET products", r#"{"results":[],"next":null}"#),
-            ("POST products", r#"{"id":1}"#),
-            ("GET engagements", r#"{"results":[],"next":null}"#),
-            ("POST engagements", r#"{"id":2}"#),
-            ("GET tests", r#"{"results":[],"next":null}"#),
-            ("POST tests", r#"{"id":3}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":1}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":2}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":3}"#),
         ]);
         let app = test_app(&base);
         let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
@@ -2044,12 +2014,6 @@ mod tests {
 
     #[tokio::test]
     async fn batched_resolver_fetches_test_findings_once_and_repairs_stale_ids() {
-        use crate::defectdojo::DojoClient;
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-        use url::Url;
-
         // Distinct occurrences (different CVEs) so their identity keys differ.
         let mk_occ = |cve: Option<&str>| Occurrence {
             machine_id: "m-1".into(),
@@ -2067,77 +2031,12 @@ mod tests {
             r#"{{"results":[{{"id":1,"test":7,"unique_id_from_tool":"{key_b}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}},{{"id":99,"test":7,"unique_id_from_tool":"{key_a}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}}],"next":null}}"#
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&hits);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let server = std::thread::spawn(move || {
-            // Serve until the two expected requests arrive (or a deadline passes)
-            // so join() below can never hang; assertions catch wrong counts.
-            while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(conn) => conn,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(e) => panic!("accept failed: {e}"),
-                };
-                let mut request = [0; 8192];
-                let size = stream.read(&mut request).unwrap();
-                let req = String::from_utf8_lossy(&request[..size]);
-                let method = req.split_whitespace().next().unwrap().to_string();
-                let path = req.split_whitespace().nth(1).unwrap().to_string();
-                seen.lock().unwrap().push(format!("{method} {path}"));
-                let (status, body) = if path.starts_with("/api/v2/findings/555/") {
-                    // §5.6 repair: the stored id is gone server-side.
-                    ("404 Not Found", r#"{"detail":"Not found."}"#.to_string())
-                } else if path.starts_with("/api/v2/findings/?") {
-                    // findings/?test=7 list: two findings, one per key.
-                    ("200 OK", list_body.clone())
-                } else {
-                    panic!("unexpected request: {method} {path}");
-                };
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-            }
-        });
-
-        let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        vars.insert("DEFENDER_TENANT_ID".into(), "t".into());
-        vars.insert("DEFENDER_CLIENT_ID".into(), "c".into());
-        vars.insert("DEFENDER_CLIENT_SECRET".into(), "s".into());
-        vars.insert("DD_URL".into(), base.as_str().into());
-        vars.insert("DD_API_TOKEN".into(), "tok".into());
-        let cfg = Config::from_map(&vars).unwrap();
-        let dojo = DojoClient::new(reqwest::Client::new(), &cfg);
-        let state = State::open_in_memory().unwrap();
-        let defender = DefenderClient::new(reqwest::Client::new(), &cfg); // never awaited in this test
-        let app = App {
-            cfg,
-            state,
-            defender,
-            dojo,
-            product_type_id: 1,
-            test_type_id: 1,
-            environment_id: 1,
-            sla_mappings: Default::default(),
-        };
-        let machine = MachineMapping {
-            machine_id: "m-1".into(),
-            product_id: 1,
-            engagement_id: 1,
-            test_id: 7,
-            endpoint_id: None,
-            original_hostname: None,
-            sanitised_hostname: "h".into(),
-            os_platform: None,
-            os_version: None,
-            snapshot: None,
-            deactivated_at: None,
-        };
+        let (base, hits) = spawn_scripted_dojo(vec![
+            (200, &list_body),
+            (404, r#"{"detail":"Not found."}"#),
+        ]);
+        let app = test_app(&base);
+        let machine = MachineMapping { test_id: 7, ..mm("m-1") };
         app.state.machine_upsert(&machine).unwrap();
         // Stored id 555 is NOT in the snapshot: forces the §5.6 repair GET.
         app.state.finding_upsert_many(&[(key_a.clone(), occ_a.clone(), Some(555))]).unwrap();
@@ -2146,7 +2045,8 @@ mod tests {
         let mut pending = PendingFindings::default();
 
         // Repair path: 404 for 555 -> mapping dropped -> re-resolved from cache to 99.
-        let r1 = app.resolve_remote_batched(&occ_a, &cache, &mut pending).await.unwrap();
+        let stored = app.state.finding_get(&key_a).unwrap();
+        let r1 = app.resolve_remote_batched(&occ_a, stored.as_ref(), &cache, &mut pending).await.unwrap();
         assert_eq!(r1.unwrap().id, 99);
         pending.flush(&app.state).unwrap();
         assert_eq!(
@@ -2154,11 +2054,13 @@ mod tests {
             Some(99)
         );
         // Cache hit for an unresolvable-by-id key: no network call at all.
-        let r2 = app.resolve_remote_batched(&occ_b, &cache, &mut pending).await.unwrap();
+        let r2 = app.resolve_remote_batched(&occ_b, None, &cache, &mut pending).await.unwrap();
         assert_eq!(r2.unwrap().id, 1);
 
-        server.join().unwrap();
         let calls = hits.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].starts_with("GET /api/v2/findings/?"));
+        assert!(calls[1].starts_with("GET /api/v2/findings/555/ "));
         // Exactly one list fetch for two resolutions, plus exactly one repair GET.
         assert_eq!(
             calls.iter().filter(|c| c.contains("findings/?")).count(),
@@ -2181,7 +2083,10 @@ mod tests {
         let row = |mid: &str| {
             serde_json::from_value::<VulnRow>(serde_json::json!({ "deviceId": mid })).unwrap()
         };
-        let rows = vec![row("B"), row("a"), row("B")];
+        let rows = vec![row("B"), row("a"), row("b")];
+        assert_eq!(group_baseline_rows(&rows).unwrap(), [("a".into(), vec![1]), ("b".into(), vec![0, 2])]);
+        assert!(group_baseline_rows(&[row("")]).is_err());
+        assert!(partition_resolved_events(vec![], &[]).is_empty());
         let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 5).unwrap();
         let ev = |i: usize, id: &str| ResolvedEvent {
             event_index: i,
@@ -2189,7 +2094,7 @@ mod tests {
             rbac_move: false,
             tuple: (ts, id.into(), "New".into()),
         };
-        let groups = partition_resolved_events(vec![ev(0, "1"), ev(1, "2"), ev(2, "3")], &rows).unwrap();
+        let groups = partition_resolved_events(vec![ev(0, "1"), ev(1, "2"), ev(2, "3")], &rows);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0, "a"); // sorted by machine id
         assert_eq!(groups[0].1.len(), 1);
@@ -2202,69 +2107,11 @@ mod tests {
 
     // ---- unified pipeline (apply_occurrence) ---------------------------------
 
-    /// Scripted mock: answers each connection in script order with the canned
-    /// body (POST → 201, everything else → 200). Returns the base URL and a log
-    /// of request lines + bodies (no headers). An empty script exits immediately.
-    fn spawn_scripted_dojo(
-        script: Vec<(&'static str, &'static str)>,
-    ) -> (url::Url, Arc<Mutex<Vec<String>>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let log2 = log.clone();
-        std::thread::spawn(move || {
-            for (_, body) in script {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let line = line.trim_end().to_string();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    assert_ne!(reader.read_line(&mut header).unwrap(), 0);
-                    if header == "\r\n" { break; }
-                    if let Some((key, value)) = header.split_once(':') {
-                        if key.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse::<usize>().unwrap();
-                        }
-                    }
-                }
-                let mut request_body = vec![0; length];
-                reader.read_exact(&mut request_body).unwrap();
-                drop(reader);
-                log2.lock().unwrap().push(format!("{line}\n{}", String::from_utf8(request_body).unwrap()));
-                let status = if line.starts_with("POST ") { "201 Created" } else { "200 OK" };
-                // A stable placeholder lets scripts supply paginated links.
-                let payload = body.replace("http://mock", &format!("http://{addr}"));
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                )
-                .unwrap();
-            }
-        });
-        (url::Url::parse(&format!("http://{addr}")).unwrap(), log)
-    }
-
     /// App wired to an in-memory state and the given mock Dojo origin.
     fn test_app(dojo_base: &url::Url) -> App {
-        use crate::config::Config;
-        let mut vars = std::collections::HashMap::new();
-        vars.insert("DEFENDER_TENANT_ID".to_string(), "t".to_string());
-        vars.insert("DEFENDER_CLIENT_ID".to_string(), "c".to_string());
-        vars.insert("DEFENDER_CLIENT_SECRET".to_string(), "s".to_string());
-        vars.insert("DD_URL".to_string(), dojo_base.as_str().to_string());
-        vars.insert("DD_API_TOKEN".to_string(), "token".to_string());
-        vars.insert("HTTP_MAX_ATTEMPTS".into(), "1".into());
-        let cfg = Config::from_map(&vars).unwrap();
+        let cfg = test_config(dojo_base);
         let state = State::open_in_memory().unwrap();
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3)).build().unwrap();
+        let http = test_http();
         App {
             defender: DefenderClient::new(http.clone(), &cfg),
             dojo: DojoClient::new(http, &cfg),
@@ -2282,13 +2129,13 @@ mod tests {
         let script = vec![
             // cache build: no findings yet
             (
-                "GET /api/v2/findings/?limit=100&test=1",
+                200,
                 r#"{"results":[],"next":null}"#,
             ),
             // create
-            ("POST /api/v2/findings/", r#"{"id":77}"#),
+            (201, r#"{"id":77}"#),
             // refresh after the cache already holds 77
-            ("PATCH /api/v2/findings/77/", "{}"),
+            (200, "{}"),
         ];
         let (base, log) = spawn_scripted_dojo(script);
         let app = test_app(&base);
@@ -2301,11 +2148,13 @@ mod tests {
         let occ = row.occurrence().unwrap();
         let key = occ.key();
         let now = Utc::now();
-        let mut caches = HashMap::new();
+        let mut cache = None;
         let mut pending = PendingFindings::default();
+        let event_time = now - Duration::days(2);
+        let tuple = (event_time, "ev1".into(), "New".into());
 
         let o1 = app
-            .apply_occurrence(&row, &occ, Status::New, Some(now), None, &mm("m1"), &mut caches, &mut pending, now)
+            .apply_occurrence(&row, &occ, Status::New, Some(&tuple), &mm("m1"), &mut cache, &mut pending, now)
             .await
             .unwrap();
         assert_eq!(o1, EventOutcome::Created);
@@ -2313,7 +2162,7 @@ mod tests {
         assert_eq!(app.state.finding_get(&key).unwrap().unwrap().finding_id, Some(77));
 
         let o2 = app
-            .apply_occurrence(&row, &occ, Status::New, Some(now), None, &mm("m1"), &mut caches, &mut pending, now)
+            .apply_occurrence(&row, &occ, Status::New, None, &mm("m1"), &mut cache, &mut pending, now)
             .await
             .unwrap();
         assert_eq!(o2, EventOutcome::Refreshed);
@@ -2326,14 +2175,16 @@ mod tests {
         );
         assert_eq!(reqs.iter().filter(|l| l.starts_with("POST ")).count(), 1);
         assert_eq!(reqs.iter().filter(|l| l.starts_with("PATCH ")).count(), 1);
+        let created: Value = serde_json::from_str(reqs[1].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(created["date"], event_time.date_naive().to_string());
     }
 
     #[tokio::test]
     async fn apply_occurrence_uses_same_run_lifecycle_state() {
         let script = vec![
-            ("PATCH /api/v2/findings/77/", "{}"),
-            ("PATCH /api/v2/findings/77/", "{}"),
-            ("PATCH /api/v2/findings/77/", "{}"),
+            (200, "{}"),
+            (200, "{}"),
+            (200, "{}"),
         ];
         let (base, _) = spawn_scripted_dojo(script);
         let app = test_app(&base);
@@ -2350,7 +2201,7 @@ mod tests {
             exceptioned: false,
             key: Some(key.clone()),
         };
-        let mut caches = HashMap::from([(1, FindingCache::from_findings(vec![finding]))]);
+        let mut cache = Some(FindingCache::from_findings(vec![finding]));
         let mut pending = PendingFindings::default();
         let now = Utc::now();
 
@@ -2361,10 +2212,9 @@ mod tests {
                     &row,
                     &occ,
                     status,
-                    Some(now),
                     None,
                     &mm("m1"),
-                    &mut caches,
+                    &mut cache,
                     &mut pending,
                     now,
                 )
@@ -2407,25 +2257,38 @@ mod tests {
                 }],
             )
             .unwrap();
-        let mut caches = HashMap::new();
+        let mut cache = None;
         let mut pending = PendingFindings::default();
         let tuple = (ts, "ev1".into(), "New".into());
         let o = app
-            .apply_occurrence(&row, &occ, Status::New, Some(ts), Some(&tuple), &mm("m1"), &mut caches, &mut pending, ts)
+            .apply_occurrence(&row, &occ, Status::New, Some(&tuple), &mm("m1"), &mut cache, &mut pending, ts)
             .await
             .unwrap();
         assert_eq!(o, EventOutcome::Dedup);
+        assert!(cache.is_none());
+        assert!(pending.entries.is_empty());
         assert!(log.lock().unwrap().is_empty(), "no HTTP calls expected for a stale event");
+    }
+
+    #[test]
+    fn product_patch_combines_changes_and_is_empty_on_replay() {
+        let current = json!({"tags": ["manual"], "business_criticality": "low", "sla_configuration": 1, "description": "old"});
+        let patch = product_patch(&current, &["defender".into()], Some("high"), Some(2), "new");
+        assert_eq!(Value::Object(patch.clone()), json!({
+            "tags": ["manual", "defender"], "business_criticality": "high",
+            "sla_configuration": 2, "description": "new",
+        }));
+        assert!(product_patch(&Value::Object(patch), &["defender".into()], Some("high"), Some(2), "new").is_empty());
     }
 
     #[test]
     fn product_metadata_updates_only_changed_criticality() {
         assert_eq!(
-            product_metadata_patch(&json!({"business_criticality": "low"}), &[], Some("high")),
+            Value::Object(product_metadata_patch(&json!({"business_criticality": "low"}), &[], Some("high"))),
             json!({"business_criticality": "high"})
         );
         assert_eq!(
-            product_metadata_patch(&json!({"business_criticality": "high"}), &[], Some("high")),
+            Value::Object(product_metadata_patch(&json!({"business_criticality": "high"}), &[], Some("high"))),
             json!({})
         );
     }
@@ -2433,19 +2296,19 @@ mod tests {
     #[test]
     fn additive_tags_preserve_existing_and_skip_unchanged() {
         assert_eq!(
-            product_metadata_patch(
+            Value::Object(product_metadata_patch(
                 &json!({"tags": ["manual", "production"]}),
                 &["production".into(), "critical".into()],
                 None
-            ),
+            )),
             json!({"tags": ["manual", "production", "critical"]})
         );
         assert_eq!(
-            product_metadata_patch(
+            Value::Object(product_metadata_patch(
                 &json!({"tags": ["manual", "production"]}),
                 &["production".into()],
                 None
-            ),
+            )),
             json!({})
         );
     }

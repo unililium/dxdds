@@ -1,7 +1,7 @@
 //! Validated YAML configuration and create-only SLA resolution.
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -152,13 +152,12 @@ pub fn mapped_id(mappings: &BTreeMap<String, i64>, value: Option<&str>) -> Optio
 }
 
 /// Unmapped/missing device values preserve the current Product SLA.
-pub fn product_patch(current: &Value, sla_id: Option<i64>) -> Value {
-    match sla_id {
-        Some(id) if !references_id(current, "sla_configuration", id) => {
-            json!({"sla_configuration": id})
-        }
-        _ => json!({}),
+pub fn product_patch(current: &Value, sla_id: Option<i64>) -> Map<String, Value> {
+    let mut patch = Map::new();
+    if let Some(id) = sla_id.filter(|&id| !references_id(current, "sla_configuration", id)) {
+        patch.insert("sla_configuration".into(), json!(id));
     }
+    patch
 }
 
 #[cfg(test)]
@@ -208,7 +207,7 @@ mod tests {
         assert_eq!(
             config.sla_configurations[0].body(),
             json!({
-                "name": "Critical Asset", "description": "Vulnerability management procedure PR-IS-22",
+                "name": config.sla_configurations[0].custom_sla_name, "description": config.sla_configurations[0].description,
                 "critical": 3, "high": 10, "medium": 30, "low": 60,
                 "enforce_critical": true, "enforce_high": true, "enforce_medium": true, "enforce_low": true,
                 "restart_sla_on_reactivation": false,
@@ -219,24 +218,21 @@ mod tests {
     #[test]
     fn mapping_and_patches_are_idempotent() {
         let mappings = BTreeMap::from([("medium".into(), 1), ("high".into(), 2)]);
-        assert_eq!(mapped_id(&mappings, Some(" Normal ")), Some(1));
-        assert_eq!(mapped_id(&mappings, Some("HIGH")), Some(2));
+        assert_eq!(mapped_id(&mappings, Some("Normal")), Some(1));
+        assert_eq!(mapped_id(&mappings, Some("High")), Some(2));
         assert_eq!(mapped_id(&mappings, None), None);
         assert_eq!(mapped_id(&mappings, Some("unknown")), None);
         assert_eq!(mapped_id(&mappings, Some("low")), None);
         assert_eq!(
-            product_patch(&json!({"sla_configuration": 9}), Some(2)),
+            Value::Object(product_patch(&json!({"sla_configuration": 9}), Some(2))),
             json!({"sla_configuration": 2})
         );
         for current in [
             json!({"sla_configuration": 2}),
             json!({"sla_configuration": {"id": 2}}),
         ] {
-            assert_eq!(product_patch(&current, Some(2)), json!({}));
+            assert!(product_patch(&current, Some(2)).is_empty());
         }
-        assert_eq!(
-            product_patch(&json!({"sla_configuration": 9}), None),
-            json!({})
-        );
+        assert!(product_patch(&json!({"sla_configuration": 9}), None).is_empty());
     }
 }

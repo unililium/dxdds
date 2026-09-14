@@ -10,6 +10,8 @@ mod lock;
 mod state;
 mod sync;
 mod sla;
+#[cfg(test)]
+mod test_support;
 
 use std::io::IsTerminal;
 use std::time::Duration;

@@ -1,6 +1,6 @@
 sla_configurations:
   - custom_sla_name: "Critical Asset"
-    description: "Vulnerability management procedure PR-IS-22"
+    description: "By Vulnerability management procedure"
 
     findings:
       critical:
@@ -19,7 +19,7 @@ sla_configurations:
     restart_sla_when_findings_are_reactivated: false
 
   - custom_sla_name: "Non-Critical Asset"
-    description: "Vulnerability management procedure PR-IS-22"
+    description: "By Vulnerability management procedure"
 
     findings:
       critical:

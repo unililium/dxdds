@@ -414,38 +414,6 @@ impl State {
         .transpose()
     }
 
-    /// Eager mapping write (reconcilable via natural key after a crash, §6.6).
-    /// Never clobbers the event watermark; only the final delta commit does.
-    #[allow(dead_code)] // seeded by tests; production writes go through finding_upsert_many
-    pub fn finding_upsert(
-        &self,
-        key: &str,
-        occ: &Occurrence,
-        finding_id: Option<i64>,
-    ) -> Result<()> {
-        let conn = self.conn.lock().expect("state mutex poisoned");
-        conn.execute(
-            "INSERT INTO finding_mapping(
-                occurrence_key, identity_version, machine_id,
-                software_vendor, software_name, software_version, cve_id, finding_id, updated_at)
-             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(occurrence_key) DO UPDATE SET
-                finding_id = COALESCE(?7, finding_mapping.finding_id),
-                updated_at = ?8",
-            params![
-                key,
-                occ.machine_id,
-                occ.vendor,
-                occ.name,
-                occ.version,
-                occ.cve,
-                finding_id,
-                rfc3339_utc(Utc::now())
-            ],
-        )?;
-        Ok(())
-    }
-
     /// §5.6 step 1: drop a stale local ID mapping.
     pub fn finding_delete(&self, key: &str) -> Result<()> {
         let conn = self.conn.lock().expect("state mutex poisoned");
@@ -456,8 +424,8 @@ impl State {
         Ok(())
     }
 
-    /// Batched variant of `finding_upsert`: one transaction per flush window
-    /// instead of one commit (fsync) per event. Same COALESCE semantics.
+    /// Eager mapping writes in one transaction per flush window (§6.6).
+    /// Preserve existing IDs on None and leave event watermarks unchanged.
     pub fn finding_upsert_many(&self, entries: &[(String, Occurrence, Option<i64>)]) -> Result<()> {
         let mut conn = self.conn.lock().expect("state mutex poisoned");
         let tx = conn.transaction()?;
@@ -613,7 +581,7 @@ mod tests {
             version: None,
             cve: None,
         };
-        s.finding_upsert(&key4, &occ, Some(4242)).unwrap();
+        s.finding_upsert_many(&[(key4.clone(), occ, Some(4242))]).unwrap();
         s.commit_delta(Some(ts(8)), ts(8), &[wm("m1", 8)]).unwrap();
         let f = s.finding_get(&key4).unwrap().unwrap();
         assert_eq!(f.finding_id, Some(4242));

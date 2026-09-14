@@ -97,11 +97,11 @@ Product `business_criticality` is synchronized from Defender XDR's
 
 | Defender `/api/machines` `deviceValue` | DefectDojo criticality |
 | --- | --- |
-| `Very Low` | `Very Low` |
+| - | `Very Low` |
 | `Low` | `Low` |
-| `Normal` or `Medium` | `Medium` |
+| `Normal` | `Medium` |
 | `High` | `High` |
-| `Very High` | `Very High` |
+| - | `Very High` |
 
 The mapped value is set when the Product is created and updated when
 `deviceValue` changes. Missing or unknown values leave the existing DefectDojo
