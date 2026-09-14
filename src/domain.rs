@@ -606,7 +606,7 @@ mod tests {
             (false, false)
         );
         assert_eq!(
-            exploit_verified(None, Some("Exploit Verified")),
+            exploit_verified(None, Some("ExploitIsVerified")),
             (true, false)
         );
         assert_eq!(

@@ -105,12 +105,7 @@ impl Machine {
         tags
     }
     pub fn criticality(&self) -> Option<&'static str> {
-        match self.device_value.as_deref()?.trim().to_ascii_lowercase().as_str() {
-            "low" => Some("low"),
-            "normal" => Some("medium"),
-            "high" => Some("high"),
-            _ => None,
-        }
+        crate::sla::device_value(self.device_value.as_deref()?)
     }
     /// §7: excluded machines are never imported as assets, even when healthy.
     pub fn excluded(&self) -> bool {
@@ -489,9 +484,12 @@ mod tests {
     #[test]
     fn device_value_maps_to_defectdojo_criticality() {
         for (value, expected) in [
+            ("Very Low", Some("very low")),
             ("Low", Some("low")),
             ("Normal", Some("medium")),
+            ("Medium", Some("medium")),
             ("High", Some("high")),
+            ("Very High", Some("very high")),
             ("Unknown", None),
         ] {
             let m: Machine = serde_json::from_value(serde_json::json!({

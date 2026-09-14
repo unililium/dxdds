@@ -9,6 +9,7 @@ mod http;
 mod lock;
 mod state;
 mod sync;
+mod sla;
 
 use std::io::IsTerminal;
 use std::time::Duration;

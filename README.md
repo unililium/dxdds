@@ -13,8 +13,9 @@ cargo build --release
 
 ## Configure
 
-All configuration is via environment variables (or a `.env` file in the working
-directory). See `SPEC.md` §9.1 for the full table. Required:
+Connection and runtime configuration use environment variables (or a `.env` file
+in the working directory). SLA policies use `SLA.config.yml` (see below).
+See `SPEC.md` §9.1 for the environment table. Required:
 
 ```
 DEFENDER_TENANT_ID
@@ -96,18 +97,54 @@ Product `business_criticality` is synchronized from Defender XDR's
 
 | Defender `/api/machines` `deviceValue` | DefectDojo criticality |
 | --- | --- |
+| `Very Low` | `Very Low` |
 | `Low` | `Low` |
-| `Normal` | `Medium` |
+| `Normal` or `Medium` | `Medium` |
 | `High` | `High` |
+| `Very High` | `Very High` |
 
 The mapped value is set when the Product is created and updated when
 `deviceValue` changes. Missing or unknown values leave the existing DefectDojo
-criticality unchanged; DefectDojo's `Very Low` value is never selected.
+criticality unchanged. Values are matched case-insensitively with surrounding
+whitespace ignored.
 
 > **Important:** this mapping deliberately uses `deviceValue` from
 > `/api/machines`, not Defender XDR's separate **Criticality** value.
 > Criticality is not present in `/api/machines`; it is available only through
 > Exposure Graphs (Advanced Hunting query needed).
+
+### Automatic SLA synchronization
+
+`SLA_CONFIG_PATH` defaults to `SLA.config.yml` in the working directory. The file
+is required and read once at startup; restart dxdds after changing it.
+`sla_configurations` and `device_value_mappings` must be **top-level siblings**,
+as in the supplied file.
+
+* Before any API access, validate YAML syntax, duplicate keys, required/unknown
+  fields, unique nonempty SLA names, boolean enforcement/reactivation flags and
+  integer `sla_days` in `0..=2147483647`. Both top-level collections must be
+  nonempty. Each mapping must reference a name declared in `sla_configurations`.
+* Before syncing devices or vulnerabilities, resolve SLAs by exact,
+  case-sensitive name across all API pages. Create missing names only. Existing
+  SLA definitions are **never edited**, even when configured days or flags differ.
+  Ambiguous remote names or failed creation abort startup.
+* Each assets phase assigns the mapped `sla_configuration` to new and previously
+  synced Products, including inactive and excluded devices already in local state.
+  Existing Product assignments are PATCHed only when different. New/recovered
+  Products receive their SLA before engagement/test provisioning and findings sync.
+* Mapping keys support `very low`, `low`, `medium`, `high`, and `very high`;
+  `normal` is an alias for `medium`. Case and surrounding whitespace are ignored;
+  duplicate normalized keys are rejected.
+* Current Defender `deviceValue` takes precedence. Offboarded devices missing
+  from Defender use their Product's last synced `business_criticality`. Older
+  Products without known criticality, or devices with unknown/unmapped values,
+  retain their existing SLA. No value is guessed and no unrelated Product is updated.
+* Startup requires the SLA list/create API and Product `sla_configuration` PATCH
+  field in the deployed OpenAPI schema. No SQLite reset or baseline rerun is needed.
+
+API references: [SLA fields](https://defectdojo-api-generated.readthedocs.io/en/latest/apimodels/SLAConfiguration/),
+[SLA endpoints](https://defectdojo-api-generated.readthedocs.io/en/latest/apimodels/SlaConfigurationsApi/),
+[Product SLA association](https://defectdojo-api-generated.readthedocs.io/en/latest/apimodels/Product/).
 
 ## Deviation: mitigated timestamp is server-managed
 
@@ -152,9 +189,11 @@ validation, retry classification, config validation, SQLite migrations and
 atomic watermark commits (`cargo test`).
 
 Compatibility regression tests use the reduced captured schema at
-`tests/fixtures/defectdojo-3.1.101.json`, plus a synthetic legacy variant. They
-cover mandatory versus optional contracts, stale Endpoint IDs, paginated
-environment lookup, inactivity/return, description idempotency, and failure paths.
+`tests/fixtures/defectdojo-3.1.101.json`, plus synthetic SLA and legacy variants
+(the reduced capture omits SLA contracts). They cover mandatory versus optional
+contracts, stale Endpoint IDs, paginated environment/SLA lookup, create-only SLA
+resolution, current/historical device assignments, inactivity/return, description
+idempotency, and failure paths. SLA writes have been tested with mock HTTP only.
 Schema compatibility was checked against the deployed API version **3.1.101**;
 this is not a claim of live write testing or support for every release.
 

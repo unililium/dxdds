@@ -1,0 +1,45 @@
+sla_configurations:
+  - custom_sla_name: "Critical Asset"
+    description: "Vulnerability management procedure PR-IS-22"
+
+    findings:
+      critical:
+        sla_days: 3
+        enforce: true
+      high:
+        sla_days: 10
+        enforce: true
+      medium:
+        sla_days: 30
+        enforce: true
+      low:
+        sla_days: 60
+        enforce: true
+
+    restart_sla_when_findings_are_reactivated: false
+
+  - custom_sla_name: "Non-Critical Asset"
+    description: "Vulnerability management procedure PR-IS-22"
+
+    findings:
+      critical:
+        sla_days: 7
+        enforce: true
+      high:
+        sla_days: 15
+        enforce: true
+      medium:
+        sla_days: 60
+        enforce: true
+      low:
+        sla_days: 120
+        enforce: true
+
+    restart_sla_when_findings_are_reactivated: true
+
+device_value_mappings:
+  very low: "Non-Critical Asset"
+  low: "Non-Critical Asset"
+  medium: "Non-Critical Asset"
+  high: "Critical Asset"
+  very high: "Critical Asset"

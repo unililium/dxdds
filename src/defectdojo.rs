@@ -181,7 +181,8 @@ type Contract = (&'static str, &'static [&'static str], &'static [&'static str],
 
 const CONTRACTS: &[Contract] = &[
     ("product_types", &["name"], &["name"], &[]),
-    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["name", "description", "tags", "business_criticality"]),
+    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["name", "description", "tags", "business_criticality", "sla_configuration"]),
+    ("sla_configurations", &[], &["name", "description", "critical", "high", "medium", "low", "enforce_critical", "enforce_high", "enforce_medium", "enforce_low", "restart_sla_on_reactivation"], &[]),
     ("engagements", &["name", "product"], &["name", "product", "target_start", "target_end", "status"], &[]),
     ("tests", &["engagement", "title"], &["title", "test_type", "engagement", "environment", "target_start", "target_end"], &[]),
     ("test_types", &["name"], &["name"], &[]),
@@ -512,9 +513,22 @@ mod tests {
         serde_json::from_str(include_str!("../tests/fixtures/defectdojo-3.1.101.json")).unwrap()
     }
 
+    /// The captured fixture predates SLA sync and omits the SLA contracts.
+    /// Supplement it synthetically rather than claiming these were captured.
+    fn with_sla_schema(mut schema: Value) -> Value {
+        let fields = CONTRACTS.iter().find(|c| c.0 == "sla_configurations").unwrap().2;
+        let properties: Map<String, Value> = fields.iter().map(|f| ((*f).into(), json!({}))).collect();
+        schema["paths"]["/api/v2/sla_configurations/"] = json!({
+            "get": {},
+            "post": {"requestBody": {"content": {"application/json": {"schema": {"properties": properties}}}}}
+        });
+        schema["components"]["schemas"]["PatchedProductRequest"]["properties"]["sla_configuration"] = json!({"type": "integer"});
+        schema
+    }
+
     /// Synthetic legacy variant; the deployed fixture itself stays unchanged.
     fn legacy_schema() -> Value {
-        let mut schema = deployed_schema();
+        let mut schema = with_sla_schema(deployed_schema());
         schema["paths"]["/api/v2/endpoints/"]["post"] = json!({
             "requestBody": {"content": {"application/json": {"schema": {
                 "properties": {"host": {"type":"string"}, "product": {"type":"integer"}}
@@ -532,7 +546,8 @@ mod tests {
 
     #[test]
     fn deployed_schema_allows_sync_without_legacy_endpoints() {
-        let schema = deployed_schema();
+        assert!(validate_contracts(&deployed_schema()).is_err());
+        let schema = with_sla_schema(deployed_schema());
         validate_contracts(&schema).unwrap();
         assert!(!supports_legacy_endpoints(&schema));
         // Required Finding fields remain strict, even with optional Endpoints off.
@@ -562,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_schema_selects_endpoint_mode_for_all_clones() {
-        for (schema, enabled) in [(deployed_schema(), false), (legacy_schema(), true)] {
+        for (schema, enabled) in [(with_sla_schema(deployed_schema()), false), (legacy_schema(), true)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {

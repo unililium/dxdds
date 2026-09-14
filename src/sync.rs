@@ -15,6 +15,7 @@ use crate::defender::{DefenderClient, Machine, VulnRow};
 use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status};
 use crate::error::{safe_code, Result, SyncError};
 use crate::state::{MachineMapping, State, Watermark};
+use crate::sla::{self, SlaConfig};
 
 #[derive(Clone)]
 pub struct App {
@@ -25,6 +26,7 @@ pub struct App {
     product_type_id: i64,
     test_type_id: i64,
     environment_id: i64,
+    sla_mappings: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Default)]
@@ -249,6 +251,7 @@ impl App {
     /// §9.4 startup checks: Defender token + machines access, DD auth, reference
     /// entity resolution/creation. Failure is a startup failure (exit 2).
     pub async fn start(cfg: Config, state: State) -> Result<App> {
+        let sla_config = SlaConfig::load(&cfg.sla_config_path)?;
         let http = build_http_client(&cfg)?;
         let defender = DefenderClient::new(http.clone(), &cfg);
         defender.check_access().await?;
@@ -256,6 +259,7 @@ impl App {
         let mut dojo = DojoClient::new(http, &cfg);
         dojo.check_auth().await?;
         dojo.validate_schema().await?;
+        let sla_mappings = sla_config.ensure(&dojo).await?;
 
         // Reference entities don't reliably honour the server-side `name` filter
         // (DRF ignores unknown filter params), so match the name client-side.
@@ -284,6 +288,7 @@ impl App {
             product_type_id,
             test_type_id,
             environment_id,
+            sla_mappings,
         })
     }
 
@@ -494,28 +499,38 @@ impl App {
         }
         // §7.4 deactivation sweep only after a fully successful inventory fetch +
         // page termination. Unreachable here if any machine/remote op failed.
+        let by_id: HashMap<_, _> = machines.iter().map(|m| (m.id.to_lowercase(), m)).collect();
         for mm in self.state.machines_outside_snapshot(run_id)? {
-            s.deactivated += u64::from(self.mark_machine_inactive(&mm).await?);
+            let machine = by_id.get(&mm.machine_id.to_lowercase()).copied();
+            s.deactivated += u64::from(self.mark_machine_inactive(&mm, machine).await?);
         }
         Ok((s, inventory))
     }
 
     /// Only called after a complete successful inventory. Repair descriptions
     /// of already-inactive mappings too, without resetting their original time.
-    async fn mark_machine_inactive(&self, mm: &MachineMapping) -> Result<bool> {
+    async fn mark_machine_inactive(&self, mm: &MachineMapping, machine: Option<&Machine>) -> Result<bool> {
         let product = self.dojo.get_product(mm.product_id).await?;
         let current = product
             .get("description")
             .and_then(Value::as_str)
             .ok_or_else(|| SyncError::Protocol("product missing description".into()))?;
         let description = product_inventory_description(current, false);
+        // Offboarded devices have no source row: use their last synced criticality.
+        // A present row with an unknown value must not fall back to stale metadata.
+        let criticality = match machine {
+            Some(m) => m.criticality(),
+            None => product.get("business_criticality").and_then(Value::as_str),
+        };
+        let mut patch = product_metadata_patch(&product, &[], criticality);
+        let sla_patch = sla::product_patch(&product, sla::mapped_id(&self.sla_mappings, criticality));
+        let fields = patch.as_object_mut().expect("metadata patch is an object");
+        fields.extend(sla_patch.as_object().unwrap().clone());
         if current != description {
-            self.dojo
-                .patch(
-                    &format!("products/{}/", mm.product_id),
-                    &json!({ "description": description }),
-                )
-                .await?;
+            fields.insert("description".into(), json!(description));
+        }
+        if !fields.is_empty() {
+            self.dojo.patch(&format!("products/{}/", mm.product_id), &patch).await?;
         }
         let changed = mm.deactivated_at.is_none();
         if changed {
@@ -626,7 +641,9 @@ impl App {
             Some(mut mm) => {
                 let product = self.dojo.get_product(mm.product_id).await?;
                 let mut patch = product_metadata_patch(&product, &m.tags(), m.criticality());
+                let sla_patch = sla::product_patch(&product, sla::mapped_id(&self.sla_mappings, m.criticality()));
                 let fields = patch.as_object_mut().expect("metadata patch is an object");
+                fields.extend(sla_patch.as_object().unwrap().clone());
                 if product.get("description").and_then(Value::as_str) != Some(desc.as_str()) {
                     fields.insert("description".into(), json!(desc));
                 }
@@ -661,6 +678,10 @@ impl App {
                 // §3.6 new machine: ownership-marker filter prevents adoption of
                 // an unrelated Product that merely shares the display name.
                 let product_id = self.ensure_product(m, &display, &desc).await?;
+                // Also covers an owned Product recovered without a local mapping.
+                if let Some(id) = sla::mapped_id(&self.sla_mappings, m.criticality()) {
+                    self.dojo.patch(&format!("products/{product_id}/"), &json!({"sla_configuration": id})).await?;
+                }
 
                 let today = Utc::now().date_naive();
                 let far = today + Duration::days(3650);
@@ -1505,6 +1526,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sla_creation_precedes_new_device_sync_and_preserves_existing_settings() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET SLAs", r#"{"results":[{"id":90,"name":"Unrelated"}],"next":"http://mock/api/v2/sla_configurations/?offset=1"}"#),
+            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset","critical":999}],"next":null}"#),
+            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#),
+            ("POST SLA", r#"{"id":20}"#),
+            ("GET products", r#"{"results":[],"next":null}"#),
+            ("GET products", r#"{"results":[],"next":null}"#),
+            ("POST product", r#"{"id":1}"#),
+            ("PATCH product", "{}"),
+            ("GET engagements", r#"{"results":[],"next":null}"#),
+            ("POST engagement", r#"{"id":2}"#),
+            ("GET tests", r#"{"results":[],"next":null}"#),
+            ("POST test", r#"{"id":3}"#),
+            // Re-resolving existing names must never edit settings, even if different.
+            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
+            ("GET SLAs", r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
+        ]);
+        let mut app = test_app(&base);
+        let config = SlaConfig::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/SLA.config.yml"))).unwrap();
+        app.sla_mappings = config.ensure(&app.dojo).await.unwrap();
+        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"Normal"})).unwrap();
+        app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        assert_eq!(config.ensure(&app.dojo).await.unwrap(), app.sla_mappings);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 14);
+        assert!(requests[..4].iter().all(|r| r.contains("/sla_configurations/")));
+        assert!(requests[3].starts_with("POST /api/v2/sla_configurations/ "));
+        let created: Value = serde_json::from_str(requests[3].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(created["name"], "Non-Critical Asset");
+        assert_eq!(created["critical"], 7);
+        assert_eq!(created["restart_sla_on_reactivation"], true);
+        let patch: Value = serde_json::from_str(requests[7].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(patch, json!({"sla_configuration":20}));
+        assert!(requests.iter().filter(|r| r.starts_with("PATCH")).all(|r| r.starts_with("PATCH /api/v2/products/")));
+    }
+
+    #[tokio::test]
+    async fn sla_sync_updates_existing_current_and_past_devices() {
+        for source in [
+            None,
+            Some(json!({"id":"m1", "deviceValue":"High"})),
+            Some(json!({"id":"m1", "deviceValue":"High", "healthStatus":"Inactive"})),
+            Some(json!({"id":"m1", "deviceValue":"High", "isExcluded":true})),
+        ] {
+            let (base, log) = spawn_scripted_dojo(vec![
+                ("GET product", r#"{"id":1,"description":"old","business_criticality":"high","sla_configuration":99}"#),
+                ("PATCH product", "{}"),
+            ]);
+            let mut app = test_app(&base);
+            app.sla_mappings.insert("high".into(), 10);
+            let mut mapping = mm("m1");
+            mapping.deactivated_at = Some(Utc::now());
+            app.state.machine_upsert(&mapping).unwrap();
+            let machines: Vec<Machine> = source.into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+            app.sync_inventory("snapshot", &machines).await.unwrap();
+            let requests = log.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            assert_eq!(patch["sla_configuration"], 10);
+            assert!(patch.get("active").is_none());
+            assert!(patch.get("lifecycle").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn inactive_device_uses_current_value_then_retains_it_when_absent() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET", r#"{"description":"old","business_criticality":"low","sla_configuration":20}"#),
+            ("PATCH", "{}"),
+            ("GET", r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#),
+        ]);
+        let mut app = test_app(&base);
+        app.sla_mappings.extend([("high".into(), 10), ("low".into(), 20)]);
+        app.state.machine_upsert(&mm("m1")).unwrap();
+        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"High", "healthStatus":"Inactive"})).unwrap();
+        app.sync_inventory("first", &[machine]).await.unwrap();
+        app.sync_inventory("second", &[]).await.unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 3); // No redundant SLA PATCH on replay.
+        let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(patch["sla_configuration"], 10);
+        assert_eq!(patch["business_criticality"], "high");
+    }
+
+    #[tokio::test]
+    async fn unknown_current_value_does_not_use_stale_criticality_for_sla() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            ("GET", r#"{"description":"old","business_criticality":"high","sla_configuration":20}"#),
+            ("PATCH", "{}"),
+        ]);
+        let mut app = test_app(&base);
+        app.sla_mappings.insert("high".into(), 10);
+        app.state.machine_upsert(&mm("m1")).unwrap();
+        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"Unknown", "healthStatus":"Inactive"})).unwrap();
+        app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        let requests = log.lock().unwrap();
+        let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+        assert!(patch.get("sla_configuration").is_none());
+    }
+
+    #[tokio::test]
     async fn environment_lookup_does_not_send_name_filter() {
         let (base, log) = spawn_scripted_dojo(vec![
             ("GET", r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#),
@@ -2000,6 +2123,7 @@ mod tests {
             product_type_id: 1,
             test_type_id: 1,
             environment_id: 1,
+            sla_mappings: Default::default(),
         };
         let machine = MachineMapping {
             machine_id: "m-1".into(),
@@ -2149,6 +2273,7 @@ mod tests {
             product_type_id: 1,
             test_type_id: 3,
             environment_id: 1,
+            sla_mappings: Default::default(),
         }
     }
 

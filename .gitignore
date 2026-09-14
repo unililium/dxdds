@@ -22,3 +22,4 @@
 
 # Development configuration
 !.env.example
+!SLA.config.yml
