@@ -32,6 +32,7 @@ pub struct App {
 
 #[derive(Default)]
 struct AssetsSummary {
+    skipped: HashSet<String>,
     seen: usize,
     excluded: usize,
     eligible: usize,
@@ -352,13 +353,15 @@ impl App {
         let bootstrap_started_at = if bootstrap { Some(Utc::now()) } else { None };
 
         let assets_t0 = std::time::Instant::now();
+        let skipped;
         let inventory = match self.assets_phase(_run_id).await {
             Ok((s, inventory)) => {
                 info!(
-                    "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} failed=0 snapshot_complete=true duration_ms={}",
-                    s.seen, s.excluded, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated,
+                    "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} skipped={} failed=0 snapshot_complete=true duration_ms={}",
+                    s.seen, s.excluded, s.eligible, s.synced, s.renamed, s.deactivated, s.reactivated, s.skipped.len(),
                     assets_t0.elapsed().as_millis()
                 );
+                skipped = s.skipped;
                 inventory
             }
             Err(e) => {
@@ -377,6 +380,7 @@ impl App {
             .state
             .machine_all()?
             .into_iter()
+            .filter(|mm| !skipped.contains(&mm.machine_id.to_lowercase()))
             .map(|mm| (mm.machine_id.to_lowercase(), mm))
             .collect();
 
@@ -502,18 +506,33 @@ impl App {
             let run_id = run_id.to_string();
             tasks.spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore closed");
-                app.sync_machine(&m, &run_id).await
+                match app.sync_machine(&m, &run_id).await {
+                    Ok(result) => Ok((m.id.to_lowercase(), Some(result))),
+                    Err(SyncError::ProductNameConflict) => {
+                        warn!(phase = "assets", machine = %domain::source_hash12(&m.id),
+                            "Product skipped: requested name already exists; retrying next run");
+                        Ok((m.id.to_lowercase(), None))
+                    }
+                    Err(error) => Err(error),
+                }
             });
         }
-        for (renamed, reactivated) in collect_tasks(tasks, "machine").await? {
-            s.synced += 1;
-            s.renamed += u64::from(renamed);
-            s.reactivated += u64::from(reactivated);
+        for (machine_id, result) in collect_tasks(tasks, "machine").await? {
+            if let Some((renamed, reactivated)) = result {
+                s.synced += 1;
+                s.renamed += u64::from(renamed);
+                s.reactivated += u64::from(reactivated);
+            } else {
+                s.skipped.insert(machine_id);
+            }
         }
         // §7.4 deactivation sweep only after a fully successful inventory fetch +
         // page termination. Unreachable here if any machine/remote op failed.
         let by_id: HashMap<_, _> = machines.iter().map(|m| (m.id.to_lowercase(), m)).collect();
         for mm in self.state.machines_outside_snapshot(run_id)? {
+            if s.skipped.contains(&mm.machine_id.to_lowercase()) {
+                continue; // A rejected rename is not evidence of device inactivity.
+            }
             let machine = by_id.get(&mm.machine_id.to_lowercase()).copied();
             s.deactivated += u64::from(self.mark_machine_inactive(&mm, machine).await?);
         }
@@ -639,7 +658,6 @@ impl App {
                 os_architecture: m.os_architecture.as_deref(),
                 version: m.version.as_deref(),
                 os_build: m.os_build.as_deref(),
-                last_seen: m.last_seen.as_deref(),
                 health_status: m.health_status.as_deref(),
                 onboarding_status: m.onboarding_status.as_deref(),
                 managed_by: m.managed_by.as_deref(),
@@ -1628,6 +1646,41 @@ mod tests {
         ] {
             assert!(body.get("endpoints").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn product_name_collision_skips_device_and_continues_inventory() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"description":"old"}"#),
+            (400, r#"{"name":["product with this name already exists."]}"#),
+            (200, r#"{"description":"other product"}"#),
+            (200, "{}"),
+            (200, r#"{"description":"old"}"#),
+            (200, "{}"),
+        ]);
+        let app = test_app(&base);
+        app.state.machine_upsert(&MachineMapping { product_id: 2, ..mm("other") }).unwrap();
+        let mut mapping = mm("m1");
+        mapping.original_hostname = Some("old-host".into());
+        mapping.snapshot = Some("previous".into());
+        app.state.machine_upsert(&mapping).unwrap();
+        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"duplicate"})).unwrap();
+        let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        assert_eq!(summary.synced, 0);
+        assert_eq!(summary.skipped, HashSet::from(["m1".into()]));
+        assert_eq!(summary.deactivated, 1);
+        assert!(app.state.machine_get("other").unwrap().unwrap().deactivated_at.is_some());
+        let saved = app.state.machine_get("m1").unwrap().unwrap();
+        assert_eq!(saved.original_hostname, mapping.original_hostname);
+        assert_eq!(saved.snapshot, mapping.snapshot);
+        assert!(saved.deactivated_at.is_none());
+        // The skipped Product remains retryable on the next run.
+        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"unique"})).unwrap();
+        assert_eq!(app.sync_machine(&machine, "next").await.unwrap(), (true, false));
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[2].starts_with("GET /api/v2/products/2/ "));
+        assert!(requests[3].starts_with("PATCH /api/v2/products/2/ "));
     }
 
     #[tokio::test]

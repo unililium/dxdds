@@ -443,7 +443,19 @@ impl DojoClient {
             return Err(SyncError::NotFound(format!("PATCH {path}: 404")));
         }
         if !status.is_success() {
-            let snippet = truncate_utf8(&resp.text().await.unwrap_or_default(), 500).to_string();
+            let text = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && path.starts_with("products/")
+                && body.get("name").is_some()
+                && serde_json::from_str::<Value>(&text).ok()
+                    .and_then(|v| v.get("name").and_then(Value::as_array).cloned())
+                    .is_some_and(|errors| errors.iter().any(|error| {
+                        error.as_str() == Some("product with this name already exists.")
+                    }))
+            {
+                return Err(SyncError::ProductNameConflict);
+            }
+            let snippet = truncate_utf8(&text, 500);
             return Err(SyncError::DefectDojo(format!("PATCH {path} failed: HTTP {}: {snippet}", status.as_u16())));
         }
         Ok(())
@@ -636,6 +648,22 @@ mod tests {
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("POST /api/v2/findings/ "));
+    }
+
+    #[tokio::test]
+    async fn only_product_rename_uniqueness_errors_are_classified_as_skippable() {
+        for (status, path, request, response, conflict) in [
+            (400, "products/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, true),
+            (400, "products/478/", json!({"name":"duplicate"}), r#"{"name":["This field may not be blank."]}"#, false),
+            (400, "products/478/", json!({"description":"new"}), r#"{"name":["product with this name already exists."]}"#, false),
+            (403, "products/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, false),
+            (400, "findings/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, false),
+        ] {
+            let (base, _) = spawn_scripted_dojo(vec![(status, response)]);
+            let client = DojoClient::new(test_http(), &test_config(&base));
+            let error = client.patch(path, &request).await.unwrap_err();
+            assert_eq!(matches!(error, SyncError::ProductNameConflict), conflict);
+        }
     }
 
     #[tokio::test]

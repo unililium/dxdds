@@ -419,7 +419,6 @@ pub struct MachineDesc<'a> {
     /// Source field `version` (OS version on this tenant; agent version on some).
     pub version: Option<&'a str>,
     pub os_build: Option<&'a str>,
-    pub last_seen: Option<&'a str>,
     pub health_status: Option<&'a str>,
     pub onboarding_status: Option<&'a str>,
     pub managed_by: Option<&'a str>,
@@ -437,7 +436,6 @@ pub fn product_description(base: &str, m: &MachineDesc) -> String {
     desc_line(&mut s, "OS Build", m.os_build);
     desc_line(&mut s, "OS Version", m.os_version);
     desc_line(&mut s, "OS Architecture", m.os_architecture);
-    desc_line(&mut s, "Last Seen", m.last_seen);
     desc_line(&mut s, "Health Status", m.health_status);
     desc_line(&mut s, "Onboarding Status", m.onboarding_status);
     desc_line(&mut s, "Managed By", m.managed_by);
@@ -786,7 +784,6 @@ mod tests {
             os_architecture: Some("x64"),
             version: Some("10.0.19045.5555"),
             os_build: Some("19045.5555"),
-            last_seen: Some("2026-07-10T00:00:00Z"),
             health_status: Some("Active"),
             onboarding_status: Some("Onboarded"),
             managed_by: Some("microsoftDefenderATP"),

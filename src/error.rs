@@ -12,6 +12,8 @@ pub enum SyncError {
     Defender(String),
     #[error("defectdojo API forbidden: {0}")]
     Forbidden(String),
+    #[error("DefectDojo Product name already exists")]
+    ProductNameConflict,
     #[error("defectdojo API error: {0}")]
     DefectDojo(String),
     #[error("protocol error: {0}")]
@@ -40,6 +42,7 @@ pub fn safe_code(e: &SyncError) -> &'static str {
         SyncError::Auth(_) => "auth",
         SyncError::Defender(_) => "defender_api",
         SyncError::Forbidden(_) => "defectdojo_forbidden",
+        SyncError::ProductNameConflict => "product_name_conflict",
         SyncError::DefectDojo(_) => "defectdojo_api",
         SyncError::Protocol(_) => "protocol",
         SyncError::NotFound(_) => "not_found",
