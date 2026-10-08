@@ -51,6 +51,22 @@ cargo run --release
 * `SYNC_INTERVAL_SECONDS>0` — loop. SIGINT/SIGTERM stop after the current
   operation and exit `0`.
 
+## Device onboarding filter
+
+Set `SYNC_ALLOWED_ONBOARDING_STATUSES=Onboarded,CanBeOnboarded` in `.env` to
+sync only devices with these onboarding statuses. Matching is exact,
+case-insensitive, and ignores surrounding whitespace. Use the API values, not UI
+labels. Empty or unset disables this filter, including for missing/unknown statuses.
+Existing health-status and Defender exclusion checks still apply.
+
+When enabled, missing or unlisted onboarding statuses skip asset provisioning
+and baseline/delta findings processing, including previously mapped devices.
+Skipped devices are counted in the Assets `skipped` summary and logged at debug.
+Their existing Products, findings, and local mappings are left untouched; they
+are not marked inactive solely because of this filter. A device with an allowed
+status resumes syncing its existing mapping. Restart after configuration changes.
+Devices absent from a complete inventory retain the existing inactivity policy.
+
 ## Asset metadata synchronization
 
 The Assets phase synchronizes metadata from every eligible Defender machine to

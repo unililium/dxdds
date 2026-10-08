@@ -2,7 +2,7 @@
 //! together, secret direct/file precedence enforced.
 
 use secrecy::SecretString;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -33,6 +33,7 @@ pub struct Config {
     pub max_lookback_hours: u64,
     pub cursor_overlap_seconds: i64,
     pub run_baseline: bool,
+    pub allowed_onboarding_statuses: HashSet<String>,
     pub max_pages: u32,
     pub state_db_path: PathBuf,
     pub sla_config_path: PathBuf,
@@ -140,6 +141,7 @@ impl fmt::Debug for Config {
             .field("max_lookback_hours", &self.max_lookback_hours)
             .field("cursor_overlap_seconds", &self.cursor_overlap_seconds)
             .field("run_baseline", &self.run_baseline)
+            .field("allowed_onboarding_statuses", &self.allowed_onboarding_statuses)
             .field("max_pages", &self.max_pages)
             .field("log_level", &self.log_level)
             .finish()
@@ -155,6 +157,11 @@ fn is_loopback(u: &Url) -> bool {
 }
 
 impl Config {
+    pub fn allows_onboarding_status(&self, status: Option<&str>) -> bool {
+        self.allowed_onboarding_statuses.is_empty()
+            || status.is_some_and(|s| self.allowed_onboarding_statuses.contains(&s.trim().to_ascii_lowercase()))
+    }
+
     pub fn from_env() -> crate::error::Result<Config> {
         let vars: HashMap<String, String> = std::env::vars().collect();
         Self::from_map(&vars).map_err(|errs| crate::error::SyncError::Config(errs.join("\n")))
@@ -258,6 +265,13 @@ impl Config {
             max_lookback_hours: lookback,
             cursor_overlap_seconds: overlap,
             run_baseline,
+            allowed_onboarding_statuses: get(vars, "SYNC_ALLOWED_ONBOARDING_STATUSES")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect(),
             max_pages,
             state_db_path: db_path,
             sla_config_path: PathBuf::from(str_or(vars, "SLA_CONFIG_PATH", "SLA.config.yml")),
@@ -305,6 +319,29 @@ mod tests {
         assert_eq!(cfg.max_lookback_hours, 336);
         assert!(cfg.run_baseline);
         assert_eq!(cfg.cursor_overlap_seconds, 1);
+    }
+
+    #[test]
+    fn onboarding_allowlist_is_optional_and_normalized() {
+        let mut vars = base_vars();
+        for value in [None, Some(""), Some("  "), Some(", ,")] {
+            if let Some(value) = value {
+                vars.insert("SYNC_ALLOWED_ONBOARDING_STATUSES".into(), value.into());
+            }
+            let cfg = Config::from_map(&vars).unwrap();
+            for status in [None, Some(""), Some("Unknown"), Some("Offboarded")] {
+                assert!(cfg.allows_onboarding_status(status));
+            }
+        }
+        vars.insert("SYNC_ALLOWED_ONBOARDING_STATUSES".into(), " Onboarded,CanBeOnboarded,onboarded, ".into());
+        let cfg = Config::from_map(&vars).unwrap();
+        assert_eq!(cfg.allowed_onboarding_statuses.len(), 2);
+        for status in ["Onboarded", " onboarded ", "CANBEONBOARDED"] {
+            assert!(cfg.allows_onboarding_status(Some(status)));
+        }
+        for status in [None, Some(""), Some("Offboarded"), Some("Unknown")] {
+            assert!(!cfg.allows_onboarding_status(status));
+        }
     }
 
     #[test]

@@ -763,6 +763,19 @@ Product business lifecycle.
 
 The raw status SHOULD still be retained as product metadata for mapped devices.
 
+### Configurable onboarding filter
+
+`SYNC_ALLOWED_ONBOARDING_STATUSES` MAY restrict devices by `onboardingStatus`.
+Entries are comma-separated, trimmed, and matched exactly case-insensitively;
+empty entries are ignored. An empty/unset allowlist MUST allow every onboarding
+status, including missing/unknown values, subject to existing health/exclusion checks.
+A nonempty allowlist MUST skip devices whose status is missing or unlisted in
+Assets, Baseline, and Delta, including previously mapped devices. Filtered devices
+MUST be counted/logged and MUST NOT be marked inactive, have their findings closed,
+or have mappings deleted solely due to filtering. Becoming allowed again resumes
+sync using existing mappings. Devices absent from a complete inventory remain
+subject to §7.4. Configuration is read once at startup.
+
 ## 7.4 Complete-snapshot requirement
 
 Deactivation is a mark-and-sweep operation and MUST occur only after the entire inventory has been fetched successfully.
@@ -959,6 +972,7 @@ On shutdown:
 | `SYNC_DELTA_MAX_LOOKBACK_HOURS` | `336` | Positive; MUST NOT exceed 336 |
 | `SYNC_CURSOR_OVERLAP_SECONDS` | `1` | Non-negative |
 | `SYNC_RUN_BASELINE` | `true` | Bootstrap baseline switch |
+| `SYNC_ALLOWED_ONBOARDING_STATUSES` | empty | Comma-separated API onboarding-status allowlist; empty/unset disables filtering |
 | `SYNC_MAX_PAGES` | `10000` | Positive pagination guard |
 | `STATE_DB_PATH` | `./defender_dojo_sync.sqlite` | Writable parent directory |
 | `LOG_LEVEL` | `INFO` | Valid tracing level/filter |

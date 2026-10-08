@@ -484,6 +484,12 @@ impl App {
             .collect();
         let mut eligible: Vec<Machine> = Vec::new();
         for m in machines {
+            if !self.cfg.allows_onboarding_status(m.onboarding_status.as_deref()) {
+                s.skipped.insert(m.id.to_lowercase());
+                debug!(phase = "assets", machine = %domain::source_hash12(&m.id),
+                    "machine skipped (onboarding status not allowed)");
+                continue;
+            }
             if m.excluded() {
                 s.excluded += 1;
                 debug!(phase = "assets", machine = %domain::source_hash12(&m.id), "machine skipped (excluded)");
@@ -531,7 +537,7 @@ impl App {
         let by_id: HashMap<_, _> = machines.iter().map(|m| (m.id.to_lowercase(), m)).collect();
         for mm in self.state.machines_outside_snapshot(run_id)? {
             if s.skipped.contains(&mm.machine_id.to_lowercase()) {
-                continue; // A rejected rename is not evidence of device inactivity.
+                continue; // A filter or rejected rename is not evidence of inactivity.
             }
             let machine = by_id.get(&mm.machine_id.to_lowercase()).copied();
             s.deactivated += u64::from(self.mark_machine_inactive(&mm, machine).await?);
@@ -1646,6 +1652,44 @@ mod tests {
         ] {
             assert!(body.get("endpoints").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn onboarding_filter_preserves_mappings_and_resumes_when_allowed() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"description":"old"}"#),
+            (200, "{}"),
+        ]);
+        let mut app = test_app(&base);
+        app.cfg.allowed_onboarding_statuses = HashSet::from(["onboarded".into(), "canbeonboarded".into()]);
+        let mut mapping = mm("mapped");
+        mapping.snapshot = Some("previous".into());
+        app.state.machine_upsert(&mapping).unwrap();
+        let machines: Vec<Machine> = [
+            json!({"id":"MAPPED","onboardingStatus":"Offboarded"}),
+            json!({"id":"transient","onboardingStatus":"Unknown"}),
+            json!({"id":"missing"}),
+        ].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+        let (summary, inventory) = app.sync_inventory("filtered", &machines).await.unwrap();
+        assert_eq!(summary.skipped.len(), 3);
+        assert_eq!(summary.synced, 0);
+        assert_eq!(summary.deactivated, 0);
+        assert!(log.lock().unwrap().is_empty());
+        let saved = app.state.machine_get("mapped").unwrap().unwrap();
+        assert_eq!(saved.snapshot, mapping.snapshot);
+        assert!(saved.deactivated_at.is_none());
+        assert!(app.state.machine_get("transient").unwrap().is_none());
+        let mappings = app.state.machine_all().unwrap().into_iter()
+            .filter(|mm| !summary.skipped.contains(&mm.machine_id.to_lowercase()))
+            .map(|mm| (mm.machine_id.to_lowercase(), mm)).collect();
+        assert!(matches!(app.resolve_machine("mapped", &inventory, &mappings), MachineResolution::Skip(_)));
+
+        let returning: Machine = serde_json::from_value(json!({"id":"mapped","onboardingStatus":" CanBeOnboarded "})).unwrap();
+        let (summary, _) = app.sync_inventory("allowed", &[returning]).await.unwrap();
+        assert_eq!(summary.synced, 1);
+        assert!(summary.skipped.is_empty());
+        assert_eq!(app.state.machine_get("mapped").unwrap().unwrap().snapshot.as_deref(), Some("allowed"));
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
