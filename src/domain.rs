@@ -324,22 +324,13 @@ pub fn numerical_severity(sev: &str) -> &'static str {
     }
 }
 
-/// §4.3. Returns (verified, unknown_level_observed).
-pub fn exploit_verified(available: Option<bool>, level: Option<&str>) -> (bool, bool) {
-    if available == Some(true) {
-        return (true, false);
-    }
-    match level
-        .map(|l| l.trim().to_ascii_lowercase().replace([' ', '_', '-'], ""))
-        .as_deref()
-    {
-        None => (false, false),
-        Some("noexploit" | "none" | "unknown" | "unproven") => (false, false),
-        Some(
-            "exploitisverified" | "exploited" | "exploitpublic" | "public"
-            | "exploitactive" | "active" | "inthewild" | "exploitinthewild",
-        ) => (true, false),
-        Some(_) => (false, true),
+/// §4.3. Returns (known_exploited, verified, unknown_level_observed).
+pub fn exploit_flags(level: Option<&str>) -> (bool, bool, bool) {
+    match level.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("noexploit") => (false, false, false),
+        Some("exploitispublic" | "exploitisinkit") => (true, false, false),
+        Some("exploitisverified") => (true, true, false),
+        Some(_) => (false, false, true),
     }
 }
 
@@ -598,20 +589,17 @@ mod tests {
 
     #[test]
     fn exploit_table() {
-        assert_eq!(exploit_verified(Some(true), None), (true, false));
-        assert_eq!(
-            exploit_verified(Some(false), Some("NoExploit")),
-            (false, false)
-        );
-        assert_eq!(
-            exploit_verified(None, Some("ExploitIsVerified")),
-            (true, false)
-        );
-        assert_eq!(
-            exploit_verified(None, Some("SomethingWeird")),
-            (false, true)
-        );
-        assert_eq!(exploit_verified(None, None), (false, false));
+        for (level, expected) in [
+            (None, (false, false, false)),
+            (Some("NoExploit"), (false, false, false)),
+            (Some("ExploitIsPublic"), (true, false, false)),
+            (Some("ExploitIsVerified"), (true, true, false)),
+            (Some("ExploitIsInKit"), (true, false, false)),
+            (Some(" exploitisverified "), (true, true, false)),
+            (Some("SomethingWeird"), (false, false, true)),
+        ] {
+            assert_eq!(exploit_flags(level), expected, "{level:?}");
+        }
     }
 
     // ---- lifecycle (oracle 1-8)

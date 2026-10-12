@@ -1139,12 +1139,10 @@ impl App {
         event_ts: Option<DateTime<Utc>>,
     ) -> FindingPayload {
         let severity = domain::normalise_severity(row.vulnerability_severity_level.as_deref());
-        let (verified, unknown_exploit) = domain::exploit_verified(
-            row.is_exploit_available,
-            row.exploitability_level.as_deref(),
-        );
+        let (known_exploited, verified, unknown_exploit) =
+            domain::exploit_flags(row.exploitability_level.as_deref());
         if unknown_exploit {
-            warn!("unknown exploitabilityLevel value observed (counter incremented; raw value not logged)");
+            warn!("unknown exploitabilityLevel: exploit flags default to false (raw value not logged)");
         }
         let first_seen = row
             .first_seen_timestamp
@@ -1184,7 +1182,7 @@ impl App {
             component_version: occ.version.clone(),
             cve: occ.cve.clone(),
             verified,
-            known_exploited: verified,
+            known_exploited,
             file_path: file_path_value(row),
             test_id: machine.test_id,
             endpoint_id: self.dojo.endpoint_id(machine.endpoint_id),
@@ -1634,6 +1632,34 @@ mod tests {
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| !r.contains("name=")));
+    }
+
+    #[test]
+    fn exploitability_flags_reach_create_refresh_and_reopen_payloads() {
+        let (base, _) = spawn_scripted_dojo(vec![]);
+        let app = test_app(&base);
+        for (level, known_exploited, verified) in [
+            (None, false, false),
+            (Some("NoExploit"), false, false),
+            (Some("exploitispublic"), true, false),
+            (Some("ExploitIsVerified"), true, true),
+            (Some(" ExploitIsInKit "), true, false),
+            (Some("Unexpected"), false, false),
+        ] {
+            for available in [None, Some(false), Some(true)] {
+                let row: VulnRow = serde_json::from_value(json!({
+                    "deviceId":"m1", "exploitabilityLevel":level, "isExploitAvailable":available,
+                })).unwrap();
+                let p = app.build_payload(&row, &row.occurrence().unwrap(), &mm("m1"), Utc::now(), None);
+                for body in [defectdojo::create_body(&p), defectdojo::refresh_body(&p, false), defectdojo::refresh_body(&p, true)] {
+                    assert_eq!(body["known_exploited"], known_exploited, "{level:?}");
+                    assert_eq!(body["verified"], verified, "{level:?}");
+                }
+                let exceptioned = defectdojo::exceptioned_refresh_body(&p);
+                assert!(exceptioned.get("verified").is_none());
+                assert!(exceptioned.get("known_exploited").is_none());
+            }
+        }
     }
 
     #[test]

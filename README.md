@@ -162,6 +162,24 @@ API references: [SLA fields](https://defectdojo-api-generated.readthedocs.io/en/
 [SLA endpoints](https://defectdojo-api-generated.readthedocs.io/en/latest/apimodels/SlaConfigurationsApi/),
 [Product SLA association](https://defectdojo-api-generated.readthedocs.io/en/latest/apimodels/Product/).
 
+## Exploitability mapping
+
+Defender `exploitabilityLevel` determines the Finding exploit flags (case-insensitive,
+with surrounding whitespace ignored):
+
+| Defender value | Known Exploited | Verified |
+| --- | --- | --- |
+| `NoExploit` | No | No |
+| `ExploitIsPublic` | Yes | No |
+| `ExploitIsVerified` | Yes | Yes |
+| `ExploitIsInKit` | Yes | No |
+
+Missing/unknown levels set both flags false; unknown levels log a safe warning.
+`isExploitAvailable` remains in descriptions but does not override these flags.
+Manual-exception refreshes leave both flags untouched; mitigation clears Verified.
+Existing findings receive the new mapping when processed by baseline or delta;
+there is no automatic backfill of unchanged findings.
+
 ## Deviation: mitigated timestamp is server-managed
 
 DefectDojo community editions reject editing the Finding `mitigated` timestamp

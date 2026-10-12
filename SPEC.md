@@ -487,7 +487,7 @@ The hash form avoids length, delimiter, and unsafe-character issues. Changing th
 | `found_by` | Resolved Test Type/tool identifier(s), schema-compatible representation |
 | `static_finding` | `false` (SAST tick is never set on imported findings) |
 | `dynamic_finding` | `false` |
-| `known_exploited` | `true` when exploit verification (§4.3) succeeds (e.g. `ExploitIsVerified`), else `false` |
+| `known_exploited` | `true` for `ExploitIsPublic`, `ExploitIsVerified`, or `ExploitIsInKit`; otherwise `false` |
 | `file_path` | `diskPaths` + `registryPaths` joined when either is present; omitted otherwise. Values exceeding DefectDojo's 4000-character limit are capped at a whole-path boundary (a single oversized path is UTF-8 truncated) |
 | `component_name` | `softwareName` |
 | `component_version` | `softwareVersion` |
@@ -502,12 +502,19 @@ Payload builders MUST omit absent optional fields rather than fabricate empty va
 
 ## 4.3 Exploit verification
 
-Set `verified=true` when at least one of the following is true:
+Map `exploitabilityLevel` using exact, case-insensitive matching after trimming:
 
-- `isExploitAvailable == true`;
-- normalised `exploitabilityLevel` is one of the configured verified/exploited values.
+| Defender value | `known_exploited` | `verified` |
+|---|---|---|
+| `NoExploit` | false | false |
+| `ExploitIsPublic` | true | false |
+| `ExploitIsVerified` | true | true |
+| `ExploitIsInKit` | true | false |
 
-The implementation MUST support observed Defender values and SHOULD use a configuration-independent normalisation table. Unknown exploitability values do not abort; they produce `verified=false` and a structured warning counter without logging the raw row.
+`isExploitAvailable` MUST NOT override these flags; it remains description metadata.
+Missing levels default both flags to false. Unknown levels also default both flags
+to false and emit a warning without logging the raw value. Existing manual-exception
+preservation and Fixed-event lifecycle rules still apply.
 
 ## 4.4 Description hygiene
 
