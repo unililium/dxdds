@@ -13,6 +13,29 @@ use crate::error::{Result, SyncError};
 pub struct SlaConfig {
     sla_configurations: Vec<SlaConfiguration>,
     device_value_mappings: BTreeMap<String, String>,
+    #[serde(default)]
+    tag_mappings: Vec<TagMapping>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagMapping {
+    tag: String,
+    sla: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlaMappings {
+    pub device_values: BTreeMap<String, i64>,
+    pub tags: Vec<(String, i64)>,
+}
+
+impl SlaMappings {
+    pub fn selected_id(&self, tags: &[String], value: Option<&str>) -> Option<i64> {
+        self.tags.iter().find(|(tag, _)| tags.contains(tag))
+            .map(|(_, id)| *id)
+            .or_else(|| mapped_id(&self.device_values, value))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,11 +147,21 @@ impl SlaConfig {
             }
         }
         config.device_value_mappings = mappings;
+        let mut tags = HashSet::new();
+        for rule in &mut config.tag_mappings {
+            rule.tag = rule.tag.trim().to_string();
+            if rule.tag.is_empty() || !tags.insert(rule.tag.clone()) {
+                return Err("tag_mappings tags must be nonempty and unique after trimming".into());
+            }
+            if !names.contains(rule.sla.as_str()) {
+                return Err(format!("tag {} references undeclared SLA: {}", rule.tag, rule.sla));
+            }
+        }
         Ok(config)
     }
 
     /// Exact name identity only: never PATCH an existing SLA's settings.
-    pub async fn ensure(&self, dojo: &DojoClient) -> Result<BTreeMap<String, i64>> {
+    pub async fn ensure(&self, dojo: &DojoClient) -> Result<SlaMappings> {
         let mut ids = BTreeMap::new();
         for sla in &self.sla_configurations {
             let name = &sla.custom_sla_name;
@@ -139,11 +172,12 @@ impl SlaConfig {
                 .await?;
             ids.insert(name, id);
         }
-        Ok(self
-            .device_value_mappings
-            .iter()
-            .map(|(value, name)| (value.clone(), ids[name]))
-            .collect())
+        Ok(SlaMappings {
+            device_values: self.device_value_mappings.iter()
+                .map(|(value, name)| (value.clone(), ids[name])).collect(),
+            tags: self.tag_mappings.iter()
+                .map(|rule| (rule.tag.clone(), ids[&rule.sla])).collect(),
+        })
     }
 }
 
@@ -151,7 +185,7 @@ pub fn mapped_id(mappings: &BTreeMap<String, i64>, value: Option<&str>) -> Optio
     mappings.get(device_value(value?)?).copied()
 }
 
-/// Unmapped/missing device values preserve the current Product SLA.
+/// No matching tag or device-value mapping preserves the current Product SLA.
 pub fn product_patch(current: &Value, sla_id: Option<i64>) -> Map<String, Value> {
     let mut patch = Map::new();
     if let Some(id) = sla_id.filter(|&id| !references_id(current, "sla_configuration", id)) {
@@ -213,6 +247,47 @@ mod tests {
                 "restart_sla_on_reactivation": false,
             })
         );
+    }
+
+    #[test]
+    fn tag_rules_are_optional_validated_and_ordered() {
+        // Strip the optional example section so each case supplies its own rules.
+        let base = CONFIG.split("tag_mappings:").next().unwrap();
+        assert!(SlaConfig::parse(base).unwrap().tag_mappings.is_empty());
+        let config = SlaConfig::parse(&format!("{base}\ntag_mappings:\n  - tag: ' production '\n    sla: 'Critical Asset'\n  - tag: development\n    sla: 'Non-Critical Asset'\n")).unwrap();
+        assert_eq!(config.tag_mappings[0].tag, "production");
+        for rules in [
+            "[{tag: '', sla: 'Critical Asset'}]",
+            "[{tag: production, sla: Missing}]",
+            "[{tag: production, sla: 'Critical Asset', typo: true}]",
+            "[{tag: production}]",
+            "[{tag: production, sla: 'Critical Asset'}, {tag: ' production ', sla: 'Non-Critical Asset'}]",
+        ] {
+            assert!(SlaConfig::parse(&format!("{base}\ntag_mappings: {rules}")).is_err(), "{rules}");
+        }
+        let mappings = SlaMappings {
+            device_values: BTreeMap::from([("high".into(), 3)]),
+            tags: vec![("production".into(), 1), ("development".into(), 2)],
+        };
+        assert_eq!(mappings.selected_id(&["development".into(), "production".into()], Some("high")), Some(1));
+        assert_eq!(mappings.selected_id(&["development".into()], None), Some(2));
+        assert_eq!(mappings.selected_id(&["Production".into()], Some("high")), Some(3));
+        assert_eq!(mappings.selected_id(&[], None), None);
+    }
+
+    #[tokio::test]
+    async fn resolved_tag_ids_preserve_configuration_order() {
+        use crate::test_support::{spawn_scripted_dojo, test_config, test_http};
+        let base_config = CONFIG.split("tag_mappings:").next().unwrap();
+        let config = SlaConfig::parse(&format!("{base_config}\ntag_mappings:\n  - tag: development\n    sla: 'Non-Critical Asset'\n  - tag: production\n    sla: 'Critical Asset'\n")).unwrap();
+        let body = r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#;
+        let (base, log) = spawn_scripted_dojo(vec![(200, body), (200, body)]);
+        let dojo = DojoClient::new(test_http(), &test_config(&base));
+        let mappings = config.ensure(&dojo).await.unwrap();
+        assert_eq!(mappings.tags, [("development".into(), 20), ("production".into(), 10)]);
+        assert_eq!(mappings.selected_id(&["production".into(), "development".into()], Some("high")), Some(20));
+        assert_eq!(mappings.selected_id(&[], Some("high")), Some(10));
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub struct App {
     product_type_id: i64,
     test_type_id: i64,
     environment_id: i64,
-    sla_mappings: std::collections::BTreeMap<String, i64>,
+    sla_mappings: sla::SlaMappings,
 }
 
 #[derive(Default)]
@@ -168,11 +168,14 @@ fn product_patch(
     current: &Value,
     tags: &[String],
     criticality: Option<&str>,
-    sla_id: Option<i64>,
+    sla_mappings: &sla::SlaMappings,
     description: &str,
 ) -> Map<String, Value> {
     let mut patch = product_metadata_patch(current, tags, criticality);
-    patch.extend(sla::product_patch(current, sla_id));
+    let effective_tags: Vec<String> = patch.get("tags").or_else(|| current.get("tags"))
+        .and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|tag| tag.as_str().map(str::to_string)).collect();
+    patch.extend(sla::product_patch(current, sla_mappings.selected_id(&effective_tags, criticality)));
     if current.get("description").and_then(Value::as_str) != Some(description) {
         patch.insert("description".into(), json!(description));
     }
@@ -562,7 +565,7 @@ impl App {
         };
         let patch = product_patch(
             &product, &[], criticality,
-            sla::mapped_id(&self.sla_mappings, criticality), &description,
+            &self.sla_mappings, &description,
         );
         if !patch.is_empty() {
             self.dojo.patch(&format!("products/{}/", mm.product_id), &Value::Object(patch)).await?;
@@ -676,7 +679,7 @@ impl App {
                 let product = self.dojo.get_product(mm.product_id).await?;
                 let mut patch = product_patch(
                     &product, &m.tags(), m.criticality(),
-                    sla::mapped_id(&self.sla_mappings, m.criticality()), &desc,
+                    &self.sla_mappings, &desc,
                 );
                 let renamed = mm.original_hostname.as_deref() != orig.as_deref();
                 if renamed {
@@ -709,9 +712,11 @@ impl App {
                 // §3.6 new machine: ownership-marker filter prevents adoption of
                 // an unrelated Product that merely shares the display name.
                 let product_id = self.ensure_product(m, &display, &desc).await?;
-                // Also covers an owned Product recovered without a local mapping.
-                if let Some(id) = sla::mapped_id(&self.sla_mappings, m.criticality()) {
-                    self.dojo.patch(&format!("products/{product_id}/"), &json!({"sla_configuration": id})).await?;
+                // Read recovered Products too: their manual tags participate in SLA selection.
+                let product = self.dojo.get_product(product_id).await?;
+                let patch = product_patch(&product, &m.tags(), m.criticality(), &self.sla_mappings, &desc);
+                if !patch.is_empty() {
+                    self.dojo.patch(&format!("products/{product_id}/"), &Value::Object(patch)).await?;
                 }
 
                 let today = Utc::now().date_naive();
@@ -1527,6 +1532,7 @@ mod tests {
             (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":1}"#),
+            (200, r#"{"description":"old"}"#),
             (200, "{}"),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":2}"#),
@@ -1543,16 +1549,80 @@ mod tests {
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(config.ensure(&app.dojo).await.unwrap(), app.sla_mappings);
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 14);
+        assert_eq!(requests.len(), 15);
         assert!(requests[..4].iter().all(|r| r.contains("/sla_configurations/")));
         assert!(requests[3].starts_with("POST /api/v2/sla_configurations/ "));
         let created: Value = serde_json::from_str(requests[3].split_once('\n').unwrap().1).unwrap();
         assert_eq!(created["name"], "Non-Critical Asset");
         assert_eq!(created["critical"], 7);
         assert_eq!(created["restart_sla_on_reactivation"], true);
-        let patch: Value = serde_json::from_str(requests[7].split_once('\n').unwrap().1).unwrap();
-        assert_eq!(patch, json!({"sla_configuration":20}));
+        let patch: Value = serde_json::from_str(requests[8].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(patch["sla_configuration"], 20);
         assert!(requests.iter().filter(|r| r.starts_with("PATCH")).all(|r| r.starts_with("PATCH /api/v2/products/")));
+    }
+
+    #[tokio::test]
+    async fn tag_sla_applies_to_active_and_inactive_products_without_redundant_patch() {
+        for inactive in [false, true] {
+            let description = if inactive { product_inventory_description("old", false) } else {
+                let machine: Machine = serde_json::from_value(json!({"id":"m1","machineTags":["new tag"]})).unwrap();
+                let (base, _) = spawn_scripted_dojo(vec![]);
+                let app = test_app(&base);
+                product_inventory_description(&domain::product_description(&app.cfg.product_description, &domain::MachineDesc {
+                    machine_id: "m1", original_hostname: None, os_platform: None, os_version: None,
+                    os_architecture: None, version: None, os_build: None, health_status: machine.health_status.as_deref(),
+                    onboarding_status: None, managed_by: None,
+                }), true)
+            };
+            let initial = json!({"description":description,"tags":["manual"],"business_criticality":"high","sla_configuration":99}).to_string();
+            let final_tags = if inactive { json!(["manual"]) } else { json!(["manual", "new_tag"]) };
+            let replay = json!({"description":description,"tags":final_tags,"business_criticality":"high","sla_configuration":{"id":10}}).to_string();
+            let (base, log) = spawn_scripted_dojo(vec![(200, &initial), (200, "{}"), (200, &replay)]);
+            let mut app = test_app(&base);
+            app.sla_mappings = sla::SlaMappings {
+                device_values: BTreeMap::from([("high".into(), 20)]),
+                tags: vec![("manual".into(), 10), ("new_tag".into(), 30)],
+            };
+            app.state.machine_upsert(&mm("m1")).unwrap();
+            let machines = if inactive { vec![] } else {
+                vec![serde_json::from_value(json!({"id":"m1","deviceValue":"High","machineTags":["new tag"]})).unwrap()]
+            };
+            app.sync_inventory("first", &machines).await.unwrap();
+            app.sync_inventory("second", &machines).await.unwrap();
+            let requests = log.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            assert_eq!(patch["sla_configuration"], 10);
+            if !inactive { assert_eq!(patch["tags"], final_tags); }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_product_manual_tag_overrides_device_value_before_provisioning() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"results":[],"next":null}"#),
+            (200, r#"{"results":[{"id":1,"description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#),
+            (200, r#"{"description":"old","tags":["manual"],"sla_configuration":99}"#),
+            (200, "{}"),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":2}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":3}"#),
+        ]);
+        let mut app = test_app(&base);
+        app.sla_mappings = sla::SlaMappings {
+            device_values: BTreeMap::from([("high".into(), 20)]),
+            tags: vec![("manual".into(), 10)],
+        };
+        let machine: Machine = serde_json::from_value(json!({"id":"m1","deviceValue":"High","machineTags":["source"]})).unwrap();
+        app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let patch: Value = serde_json::from_str(requests[3].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(patch["sla_configuration"], 10);
+        assert_eq!(patch["tags"], json!(["manual", "source"]));
+        assert!(requests[4].starts_with("GET /api/v2/engagements/?"));
+        assert_eq!(app.state.machine_get("m1").unwrap().unwrap().product_id, 1);
     }
 
     #[tokio::test]
@@ -1568,7 +1638,7 @@ mod tests {
                 (200, "{}"),
             ]);
             let mut app = test_app(&base);
-            app.sla_mappings.insert("high".into(), 10);
+            app.sla_mappings.device_values.insert("high".into(), 10);
             let mut mapping = mm("m1");
             mapping.deactivated_at = Some(Utc::now());
             app.state.machine_upsert(&mapping).unwrap();
@@ -1591,7 +1661,7 @@ mod tests {
             (200, r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#),
         ]);
         let mut app = test_app(&base);
-        app.sla_mappings.extend([("high".into(), 10), ("low".into(), 20)]);
+        app.sla_mappings.device_values.extend([("high".into(), 10), ("low".into(), 20)]);
         app.state.machine_upsert(&mm("m1")).unwrap();
         let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"High", "healthStatus":"Inactive"})).unwrap();
         app.sync_inventory("first", &[machine]).await.unwrap();
@@ -1610,7 +1680,7 @@ mod tests {
             (200, "{}"),
         ]);
         let mut app = test_app(&base);
-        app.sla_mappings.insert("high".into(), 10);
+        app.sla_mappings.device_values.insert("high".into(), 10);
         app.state.machine_upsert(&mm("m1")).unwrap();
         let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"Unknown", "healthStatus":"Inactive"})).unwrap();
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
@@ -1861,6 +1931,8 @@ mod tests {
             (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":1}"#),
+            (200, r#"{"description":"Defender inventory status: Active\nold\n"}"#),
+            (200, "{}"),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":2}"#),
             (200, r#"{"results":[],"next":null}"#),
@@ -1874,7 +1946,7 @@ mod tests {
         assert_eq!(mapping.endpoint_id, None);
         assert_eq!(mapping.test_id, 3);
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 9);
         let body: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
         assert!(body["description"].as_str().unwrap().starts_with("Defender inventory status: Active\n"));
         assert!(body.get("active").is_none());
@@ -2394,14 +2466,27 @@ mod tests {
     }
 
     #[test]
+    fn new_synced_tag_overrides_device_value_in_same_patch() {
+        let mappings = sla::SlaMappings {
+            device_values: BTreeMap::from([("high".into(), 20)]),
+            tags: vec![("Corporate_servers".into(), 10)],
+        };
+        let current = json!({"tags":["manual"], "description":"old", "sla_configuration":20});
+        let patch = product_patch(&current, &["Corporate_servers".into()], Some("high"), &mappings, "old");
+        assert_eq!(patch["sla_configuration"], 10);
+        assert_eq!(patch["tags"], json!(["manual", "Corporate_servers"]));
+    }
+
+    #[test]
     fn product_patch_combines_changes_and_is_empty_on_replay() {
         let current = json!({"tags": ["manual"], "business_criticality": "low", "sla_configuration": 1, "description": "old"});
-        let patch = product_patch(&current, &["defender".into()], Some("high"), Some(2), "new");
+        let mappings = sla::SlaMappings { device_values: BTreeMap::from([("high".into(), 2)]), tags: vec![] };
+        let patch = product_patch(&current, &["defender".into()], Some("high"), &mappings, "new");
         assert_eq!(Value::Object(patch.clone()), json!({
             "tags": ["manual", "defender"], "business_criticality": "high",
             "sla_configuration": 2, "description": "new",
         }));
-        assert!(product_patch(&Value::Object(patch), &["defender".into()], Some("high"), Some(2), "new").is_empty());
+        assert!(product_patch(&Value::Object(patch), &["defender".into()], Some("high"), &mappings, "new").is_empty());
     }
 
     #[test]

@@ -133,8 +133,8 @@ whitespace ignored.
 
 `SLA_CONFIG_PATH` defaults to `SLA.config.yml` in the working directory. The file
 is required and read once at startup; restart dxdds after changing it.
-`sla_configurations` and `device_value_mappings` must be **top-level siblings**,
-as in the supplied file.
+`sla_configurations`, `device_value_mappings`, and optional `tag_mappings` are
+**top-level siblings**, as in the supplied file.
 
 * Before any API access, validate YAML syntax, duplicate keys, required/unknown
   fields, unique nonempty SLA names, boolean enforcement/reactivation flags and
@@ -148,10 +148,30 @@ as in the supplied file.
   synced Products, including inactive and excluded devices already in local state.
   Existing Product assignments are PATCHed only when different. New/recovered
   Products receive their SLA before engagement/test provisioning and findings sync.
+* Optional `tag_mappings` selects SLAs using effective Product tags: existing
+  manual/retained tags plus newly synchronized Defender tags. The first matching
+  rule wins and overrides Device Value. Matching is exact and case-sensitive;
+  configuration tag whitespace is trimmed. Use normalized Product tag spelling
+  (`Corporate_servers`, not `Corporate servers`). Empty/absent rules or no match
+  fall back to Device Value. Duplicate/empty tags, unknown rule fields, and
+  undeclared SLA references fail startup. This applies to new, recovered, active,
+  and inactive mapped Products, subject to the onboarding filter. Tags and SLA
+  changes are combined into one PATCH; recovered Products are read to include
+  their manual tags. Since Defender tags are additive, removed source tags can
+  continue selecting an SLA until removed from the Product.
+
+  ```yaml
+  tag_mappings:
+    - tag: "production"
+      sla: "Critical Asset"
+    - tag: "development"
+      sla: "Non-Critical Asset"
+  ```
+
 * Mapping keys support `very low`, `low`, `medium`, `high`, and `very high`;
   `normal` is an alias for `medium`. Case and surrounding whitespace are ignored;
   duplicate normalized keys are rejected.
-* Current Defender `deviceValue` takes precedence. Offboarded devices missing
+* When no tag rule matches, current Defender `deviceValue` takes precedence. Offboarded devices missing
   from Defender use their Product's last synced `business_criticality`. Older
   Products without known criticality, or devices with unknown/unmapped values,
   retain their existing SLA. No value is guessed and no unrelated Product is updated.

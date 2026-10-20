@@ -43,3 +43,14 @@ device_value_mappings:
   medium: "Non-Critical Asset"
   high: "Critical Asset"
   very high: "Critical Asset"
+
+# Optional ordered rules: first matching Product tag overrides Device Value.
+# Matches effective Product tags, including manual and retained Defender tags.
+# Exact, case-sensitive tag names; use underscores for synced tags with spaces.
+tag_mappings: []
+# Example:
+# tag_mappings:
+#   - tag: "production"
+#     sla: "Critical Asset"
+#   - tag: "development"
+#     sla: "Non-Critical Asset"

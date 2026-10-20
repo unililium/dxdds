@@ -857,6 +857,24 @@ Defender `deviceValue` MUST map to Product `business_criticality` as `Low` → `
 
 ---
 
+## 7.11 Tag-based SLA selection
+
+`SLA.config.yml` MAY contain an optional top-level `tag_mappings` list of
+`{tag, sla}` rules. Tags MUST be nonempty and unique after trimming, SLA names
+MUST reference declared definitions, and unknown rule fields MUST fail startup.
+Missing/empty rules retain Device Value behavior. Rule order MUST be preserved.
+
+The first exact, case-sensitive match against effective Product tags (existing
+manual/retained tags plus newly synchronized Defender tags) MUST select the SLA,
+overriding Device Value. No matching tag MUST fall back to existing Device Value
+selection; if neither mapping resolves, preserve the existing assignment. This
+applies to new, recovered, active, and inactive mapped Products, subject to the
+onboarding filter. New/recovered Products MUST receive the selected SLA before
+Engagement/Test provisioning. Unchanged SLA assignments MUST NOT be PATCHed.
+Tags and SLA changes SHOULD share one PATCH. Existing SLA definitions remain
+create-only and configuration is resolved once at startup. Additively retained
+tags continue participating until removed from the Product.
+
 # 8. Failure, consistency, and reliability semantics
 
 ## 8.1 Abort conditions
