@@ -1,15 +1,15 @@
 //! Entry point: env loading, logging, lock, startup checks, run loop, exit codes.
 
 mod config;
-mod defender;
 mod defectdojo;
+mod defender;
 mod domain;
 mod error;
 mod http;
 mod lock;
+mod sla;
 mod state;
 mod sync;
-mod sla;
 #[cfg(test)]
 mod test_support;
 
@@ -40,7 +40,9 @@ fn load_dotenv() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let k = k.trim();
         if k.is_empty() || k.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
             continue;
@@ -63,7 +65,10 @@ fn init_logging(level: &str) -> Result<(), String> {
     let filter = EnvFilter::try_new(level).map_err(|e| e.to_string())?;
     let use_json = !std::io::stderr().is_terminal();
     if use_json {
-        tracing_subscriber::fmt().with_env_filter(filter).json().init();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }

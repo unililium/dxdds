@@ -581,7 +581,8 @@ mod tests {
             version: None,
             cve: None,
         };
-        s.finding_upsert_many(&[(key4.clone(), occ, Some(4242))]).unwrap();
+        s.finding_upsert_many(&[(key4.clone(), occ, Some(4242))])
+            .unwrap();
         s.commit_delta(Some(ts(8)), ts(8), &[wm("m1", 8)]).unwrap();
         let f = s.finding_get(&key4).unwrap().unwrap();
         assert_eq!(f.finding_id, Some(4242));

@@ -32,7 +32,9 @@ pub struct SlaMappings {
 
 impl SlaMappings {
     pub fn selected_id(&self, tags: &[String], value: Option<&str>) -> Option<i64> {
-        self.tags.iter().find(|(tag, _)| tags.contains(tag))
+        self.tags
+            .iter()
+            .find(|(tag, _)| tags.contains(tag))
             .map(|(_, id)| *id)
             .or_else(|| mapped_id(&self.device_values, value))
     }
@@ -154,7 +156,10 @@ impl SlaConfig {
                 return Err("tag_mappings tags must be nonempty and unique after trimming".into());
             }
             if !names.contains(rule.sla.as_str()) {
-                return Err(format!("tag {} references undeclared SLA: {}", rule.tag, rule.sla));
+                return Err(format!(
+                    "tag {} references undeclared SLA: {}",
+                    rule.tag, rule.sla
+                ));
             }
         }
         Ok(config)
@@ -173,10 +178,16 @@ impl SlaConfig {
             ids.insert(name, id);
         }
         Ok(SlaMappings {
-            device_values: self.device_value_mappings.iter()
-                .map(|(value, name)| (value.clone(), ids[name])).collect(),
-            tags: self.tag_mappings.iter()
-                .map(|rule| (rule.tag.clone(), ids[&rule.sla])).collect(),
+            device_values: self
+                .device_value_mappings
+                .iter()
+                .map(|(value, name)| (value.clone(), ids[name]))
+                .collect(),
+            tags: self
+                .tag_mappings
+                .iter()
+                .map(|rule| (rule.tag.clone(), ids[&rule.sla]))
+                .collect(),
         })
     }
 }
@@ -269,9 +280,15 @@ mod tests {
             device_values: BTreeMap::from([("high".into(), 3)]),
             tags: vec![("production".into(), 1), ("development".into(), 2)],
         };
-        assert_eq!(mappings.selected_id(&["development".into(), "production".into()], Some("high")), Some(1));
+        assert_eq!(
+            mappings.selected_id(&["development".into(), "production".into()], Some("high")),
+            Some(1)
+        );
         assert_eq!(mappings.selected_id(&["development".into()], None), Some(2));
-        assert_eq!(mappings.selected_id(&["Production".into()], Some("high")), Some(3));
+        assert_eq!(
+            mappings.selected_id(&["Production".into()], Some("high")),
+            Some(3)
+        );
         assert_eq!(mappings.selected_id(&[], None), None);
     }
 
@@ -284,8 +301,14 @@ mod tests {
         let (base, log) = spawn_scripted_dojo(vec![(200, body), (200, body)]);
         let dojo = DojoClient::new(test_http(), &test_config(&base));
         let mappings = config.ensure(&dojo).await.unwrap();
-        assert_eq!(mappings.tags, [("development".into(), 20), ("production".into(), 10)]);
-        assert_eq!(mappings.selected_id(&["production".into(), "development".into()], Some("high")), Some(20));
+        assert_eq!(
+            mappings.tags,
+            [("development".into(), 20), ("production".into(), 10)]
+        );
+        assert_eq!(
+            mappings.selected_id(&["production".into(), "development".into()], Some("high")),
+            Some(20)
+        );
         assert_eq!(mappings.selected_id(&[], Some("high")), Some(10));
         assert_eq!(log.lock().unwrap().len(), 2);
     }

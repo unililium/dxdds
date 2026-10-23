@@ -27,7 +27,14 @@ pub fn acquire(db_path: &Path) -> Result<ProcessLock> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
     }
-    file.try_lock_exclusive()
-        .map_err(|_| SyncError::Lock(format!("another sync instance holds {}", lock_path.display())))?;
-    Ok(ProcessLock { _file: file, _path: lock_path })
+    file.try_lock_exclusive().map_err(|_| {
+        SyncError::Lock(format!(
+            "another sync instance holds {}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(ProcessLock {
+        _file: file,
+        _path: lock_path,
+    })
 }

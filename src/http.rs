@@ -36,7 +36,11 @@ pub fn retry_after(resp: &Response) -> Option<Duration> {
 
 /// Retry policy for idempotent requests (GET/PATCH, token POST).
 /// Returns the final response; the caller inspects non-2xx statuses.
-pub async fn send_with_retry<F>(system: &'static str, max_attempts: u32, build: F) -> Result<Response>
+pub async fn send_with_retry<F>(
+    system: &'static str,
+    max_attempts: u32,
+    build: F,
+) -> Result<Response>
 where
     F: Fn() -> RequestBuilder,
 {
@@ -50,7 +54,13 @@ where
                     let delay = retry_after(&resp)
                         .map(|d| d.max(backoff_delay(attempt)))
                         .unwrap_or_else(|| backoff_delay(attempt));
-                    tracing::warn!(system, status, attempt, delay_ms = delay.as_millis() as u64, "transient HTTP status, retrying");
+                    tracing::warn!(
+                        system,
+                        status,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "transient HTTP status, retrying"
+                    );
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -60,7 +70,12 @@ where
                 let transient = e.is_timeout() || e.is_connect() || e.is_request();
                 if transient && attempt < max_attempts {
                     let delay = backoff_delay(attempt);
-                    tracing::warn!(system, attempt, delay_ms = delay.as_millis() as u64, "transient transport error, retrying");
+                    tracing::warn!(
+                        system,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "transient transport error, retrying"
+                    );
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -73,15 +88,22 @@ where
 /// §2.3 / §3.4: absolute URL, no user info, origin must match the configured
 /// API origin, no repeats. Path and query are preserved exactly.
 pub fn validate_next_link(next: &str, allowed: &Url, seen: &mut HashSet<String>) -> Result<Url> {
-    let u = Url::parse(next).map_err(|_| SyncError::Protocol("malformed pagination link".into()))?;
+    let u =
+        Url::parse(next).map_err(|_| SyncError::Protocol("malformed pagination link".into()))?;
     if !u.username().is_empty() || u.password().is_some() {
-        return Err(SyncError::Protocol("pagination link contains user info".into()));
+        return Err(SyncError::Protocol(
+            "pagination link contains user info".into(),
+        ));
     }
     if u.origin() != allowed.origin() {
-        return Err(SyncError::Protocol("cross-origin pagination link rejected (credentials not forwarded)".into()));
+        return Err(SyncError::Protocol(
+            "cross-origin pagination link rejected (credentials not forwarded)".into(),
+        ));
     }
     if !seen.insert(u.as_str().to_string()) {
-        return Err(SyncError::Protocol("repeated pagination link detected, aborting".into()));
+        return Err(SyncError::Protocol(
+            "repeated pagination link detected, aborting".into(),
+        ));
     }
     Ok(u)
 }
@@ -100,7 +122,8 @@ pub async fn json_body(resp: Response, label: &str) -> Result<Value> {
         )));
     }
     let text = resp.text().await.map_err(SyncError::Http)?;
-    serde_json::from_str(&text).map_err(|e| SyncError::Protocol(format!("{label}: invalid JSON response: {e}")))
+    serde_json::from_str(&text)
+        .map_err(|e| SyncError::Protocol(format!("{label}: invalid JSON response: {e}")))
 }
 
 #[cfg(test)]
@@ -146,9 +169,19 @@ mod tests {
         // cross-origin rejected (oracle 43/52)
         assert!(validate_next_link("https://evil.example/api/machines", &base, &mut seen).is_err());
         // scheme downgrade rejected via origin mismatch
-        assert!(validate_next_link("http://api-eu.security.microsoft.com/api/machines", &base, &mut seen).is_err());
+        assert!(validate_next_link(
+            "http://api-eu.security.microsoft.com/api/machines",
+            &base,
+            &mut seen
+        )
+        .is_err());
         // user info rejected
-        assert!(validate_next_link("https://user:pw@api-eu.security.microsoft.com/api", &base, &mut seen).is_err());
+        assert!(validate_next_link(
+            "https://user:pw@api-eu.security.microsoft.com/api",
+            &base,
+            &mut seen
+        )
+        .is_err());
         // malformed rejected
         assert!(validate_next_link("not a url", &base, &mut seen).is_err());
     }

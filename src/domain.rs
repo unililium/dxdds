@@ -348,11 +348,11 @@ pub fn mitigation_text(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-        software
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|n| format!("Apply the vendor's security guidance for {n}."))
-    });
+            software
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("Apply the vendor's security guidance for {n}."))
+        });
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
         let link = format!("[Recommended security update]({u})");
         text = Some(match text {

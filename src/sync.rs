@@ -13,10 +13,12 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFinding};
 use crate::defender::{DefenderClient, Machine, VulnRow};
-use crate::domain::{self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status};
+use crate::domain::{
+    self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status,
+};
 use crate::error::{safe_code, Result, SyncError};
-use crate::state::{FindingMapping, MachineMapping, State, Watermark};
 use crate::sla::{self, SlaConfig};
+use crate::state::{FindingMapping, MachineMapping, State, Watermark};
 
 #[derive(Clone)]
 pub struct App {
@@ -138,7 +140,11 @@ fn decide_resolution(mapped: Option<MachineMapping>, in_inventory: bool) -> Mach
     }
 }
 
-fn product_metadata_patch(current: &Value, defender_tags: &[String], criticality: Option<&str>) -> Map<String, Value> {
+fn product_metadata_patch(
+    current: &Value,
+    defender_tags: &[String],
+    criticality: Option<&str>,
+) -> Map<String, Value> {
     let mut patch = serde_json::Map::new();
     let mut tags: Vec<String> = current
         .get("tags")
@@ -172,10 +178,18 @@ fn product_patch(
     description: &str,
 ) -> Map<String, Value> {
     let mut patch = product_metadata_patch(current, tags, criticality);
-    let effective_tags: Vec<String> = patch.get("tags").or_else(|| current.get("tags"))
-        .and_then(Value::as_array).into_iter().flatten()
-        .filter_map(|tag| tag.as_str().map(str::to_string)).collect();
-    patch.extend(sla::product_patch(current, sla_mappings.selected_id(&effective_tags, criticality)));
+    let effective_tags: Vec<String> = patch
+        .get("tags")
+        .or_else(|| current.get("tags"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str().map(str::to_string))
+        .collect();
+    patch.extend(sla::product_patch(
+        current,
+        sla_mappings.selected_id(&effective_tags, criticality),
+    ));
     if current.get("description").and_then(Value::as_str) != Some(description) {
         patch.insert("description".into(), json!(description));
     }
@@ -218,7 +232,10 @@ fn product_inventory_description(description: &str, active: bool) -> String {
     };
     let description = format!("{PREFIX}{status}\n{metadata}");
     // Reserve the final newline so truncation stays idempotent on replay.
-    format!("{}\n", domain::truncate_utf8(&description, PRODUCT_DESCRIPTION_MAX - 1))
+    format!(
+        "{}\n",
+        domain::truncate_utf8(&description, PRODUCT_DESCRIPTION_MAX - 1)
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,8 +326,8 @@ impl App {
             &cfg.product_type_name,
         )
         .await?;
-        let test_type_id = ensure_named(&dojo, "test type", "test_types/", &cfg.test_type_name)
-            .await?;
+        let test_type_id =
+            ensure_named(&dojo, "test type", "test_types/", &cfg.test_type_name).await?;
         let environment_id = ensure_named(
             &dojo,
             "environment",
@@ -412,13 +429,15 @@ impl App {
             // §1.4: bootstrap cursor = bootstrap_started_at - overlap, persisted before delta.
             let initial = ts - Duration::seconds(self.cfg.cursor_overlap_seconds);
             self.state.persist_initial_cursor(initial, Utc::now())?;
-            self.delta_guarded(now, initial, &inventory, &mappings).await
+            self.delta_guarded(now, initial, &inventory, &mappings)
+                .await
         } else if let Some(c) = cursor {
             self.delta_guarded(now, c, &inventory, &mappings).await
         } else {
             // No cursor, baseline disabled: delta starts at now - lookback (§1.4).
             let initial = now - Duration::hours(self.cfg.max_lookback_hours as i64);
-            self.delta_guarded(now, initial, &inventory, &mappings).await
+            self.delta_guarded(now, initial, &inventory, &mappings)
+                .await
         }
     }
 
@@ -487,7 +506,10 @@ impl App {
             .collect();
         let mut eligible: Vec<Machine> = Vec::new();
         for m in machines {
-            if !self.cfg.allows_onboarding_status(m.onboarding_status.as_deref()) {
+            if !self
+                .cfg
+                .allows_onboarding_status(m.onboarding_status.as_deref())
+            {
                 s.skipped.insert(m.id.to_lowercase());
                 debug!(phase = "assets", machine = %domain::source_hash12(&m.id),
                     "machine skipped (onboarding status not allowed)");
@@ -550,7 +572,11 @@ impl App {
 
     /// Only called after a complete successful inventory. Repair descriptions
     /// of already-inactive mappings too, without resetting their original time.
-    async fn mark_machine_inactive(&self, mm: &MachineMapping, machine: Option<&Machine>) -> Result<bool> {
+    async fn mark_machine_inactive(
+        &self,
+        mm: &MachineMapping,
+        machine: Option<&Machine>,
+    ) -> Result<bool> {
         let product = self.dojo.get_product(mm.product_id).await?;
         let current = product
             .get("description")
@@ -563,12 +589,14 @@ impl App {
             Some(m) => m.criticality(),
             None => product.get("business_criticality").and_then(Value::as_str),
         };
-        let patch = product_patch(
-            &product, &[], criticality,
-            &self.sla_mappings, &description,
-        );
+        let patch = product_patch(&product, &[], criticality, &self.sla_mappings, &description);
         if !patch.is_empty() {
-            self.dojo.patch(&format!("products/{}/", mm.product_id), &Value::Object(patch)).await?;
+            self.dojo
+                .patch(
+                    &format!("products/{}/", mm.product_id),
+                    &Value::Object(patch),
+                )
+                .await?;
         }
         let changed = mm.deactivated_at.is_none();
         if changed {
@@ -678,8 +706,11 @@ impl App {
             Some(mut mm) => {
                 let product = self.dojo.get_product(mm.product_id).await?;
                 let mut patch = product_patch(
-                    &product, &m.tags(), m.criticality(),
-                    &self.sla_mappings, &desc,
+                    &product,
+                    &m.tags(),
+                    m.criticality(),
+                    &self.sla_mappings,
+                    &desc,
                 );
                 let renamed = mm.original_hostname.as_deref() != orig.as_deref();
                 if renamed {
@@ -687,7 +718,10 @@ impl App {
                 }
                 if !patch.is_empty() {
                     self.dojo
-                        .patch(&format!("products/{}/", mm.product_id), &Value::Object(patch))
+                        .patch(
+                            &format!("products/{}/", mm.product_id),
+                            &Value::Object(patch),
+                        )
                         .await?;
                 }
                 // §7.6: only the managed description and local state change.
@@ -714,9 +748,17 @@ impl App {
                 let product_id = self.ensure_product(m, &display, &desc).await?;
                 // Read recovered Products too: their manual tags participate in SLA selection.
                 let product = self.dojo.get_product(product_id).await?;
-                let patch = product_patch(&product, &m.tags(), m.criticality(), &self.sla_mappings, &desc);
+                let patch = product_patch(
+                    &product,
+                    &m.tags(),
+                    m.criticality(),
+                    &self.sla_mappings,
+                    &desc,
+                );
                 if !patch.is_empty() {
-                    self.dojo.patch(&format!("products/{product_id}/"), &Value::Object(patch)).await?;
+                    self.dojo
+                        .patch(&format!("products/{product_id}/"), &Value::Object(patch))
+                        .await?;
                 }
 
                 let today = Utc::now().date_naive();
@@ -1016,7 +1058,9 @@ impl App {
         let cache = cache.as_mut().expect("cache initialized");
 
         let payload = self.build_payload(row, occ, machine, now, tuple.map(|t| t.0));
-        let remote = self.resolve_remote_batched(occ, stored.as_ref(), cache, pending).await?;
+        let remote = self
+            .resolve_remote_batched(occ, stored.as_ref(), cache, pending)
+            .await?;
         let state = remote_state(&remote);
 
         match domain::decide(status, state) {
@@ -1206,7 +1250,10 @@ struct FindingCache {
 
 impl FindingCache {
     fn from_findings(fs: Vec<RemoteFinding>) -> Self {
-        let mut cache = Self { by_key: HashMap::new(), by_id: HashMap::new() };
+        let mut cache = Self {
+            by_key: HashMap::new(),
+            by_id: HashMap::new(),
+        };
         for finding in fs {
             cache.insert(finding);
         }
@@ -1414,9 +1461,21 @@ fn build_description(
         )),
     );
     domain::desc_line(&mut s, "CVE", Some(&cve_link_text(occ.cve.as_deref())));
-    domain::desc_line(&mut s, "Disk Paths", path_text(row.disk_paths.as_ref()).as_deref());
-    domain::desc_line(&mut s, "Registry Paths", path_text(row.registry_paths.as_ref()).as_deref());
-    domain::desc_line(&mut s, "Severity", row.vulnerability_severity_level.as_deref());
+    domain::desc_line(
+        &mut s,
+        "Disk Paths",
+        path_text(row.disk_paths.as_ref()).as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "Registry Paths",
+        path_text(row.registry_paths.as_ref()).as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "Severity",
+        row.vulnerability_severity_level.as_deref(),
+    );
     domain::desc_line(
         &mut s,
         "CVSS",
@@ -1424,14 +1483,42 @@ fn build_description(
             .and_then(|v| v.partial_cmp(&0.0).map(|_| format!("{v}")))
             .as_deref(),
     );
-    domain::desc_line(&mut s, "Exploitability", row.exploitability_level.as_deref());
-    domain::desc_line(&mut s, "Exploit Available", row.is_exploit_available.map(|b| b.to_string()).as_deref());
-    domain::desc_line(&mut s, "First Seen", first_seen.map(domain::rfc3339_utc).as_deref());
-    domain::desc_line(&mut s, "Last Seen", last_seen.map(domain::rfc3339_utc).as_deref());
+    domain::desc_line(
+        &mut s,
+        "Exploitability",
+        row.exploitability_level.as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "Exploit Available",
+        row.is_exploit_available.map(|b| b.to_string()).as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "First Seen",
+        first_seen.map(domain::rfc3339_utc).as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "Last Seen",
+        last_seen.map(domain::rfc3339_utc).as_deref(),
+    );
     domain::desc_line(&mut s, "RBAC Group", row.rbac_group().as_deref());
-    domain::desc_line(&mut s, "End of Support Status", row.end_of_support_status.as_deref());
-    domain::desc_line(&mut s, "End of Support Date", row.end_of_support_date.as_deref());
-    domain::desc_line(&mut s, "CVE Mitigation Status", row.cve_mitigation_status.as_deref());
+    domain::desc_line(
+        &mut s,
+        "End of Support Status",
+        row.end_of_support_status.as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "End of Support Date",
+        row.end_of_support_date.as_deref(),
+    );
+    domain::desc_line(
+        &mut s,
+        "CVE Mitigation Status",
+        row.cve_mitigation_status.as_deref(),
+    );
     s.push_str("*--dxdds <3*\n");
     s
 }
@@ -1514,20 +1601,41 @@ mod tests {
                 Err(SyncError::Abort("test failure".into()))
             });
             let error = tokio::time::timeout(
-                std::time::Duration::from_secs(3), collect_tasks(tasks, "test"),
-            ).await.unwrap().unwrap_err();
+                std::time::Duration::from_secs(3),
+                collect_tasks(tasks, "test"),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
             assert!(matches!(error, SyncError::Abort(_)));
-            assert!(error.to_string().contains(if panic { "task panicked" } else { "test failure" }));
-            assert_eq!(semaphore.available_permits(), 1, "sibling must be dropped before return");
+            assert!(error.to_string().contains(if panic {
+                "task panicked"
+            } else {
+                "test failure"
+            }));
+            assert_eq!(
+                semaphore.available_permits(),
+                1,
+                "sibling must be dropped before return"
+            );
         }
     }
 
     #[tokio::test]
     async fn sla_creation_precedes_new_device_sync_and_preserves_existing_settings() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"results":[{"id":90,"name":"Unrelated"}],"next":"http://mock/api/v2/sla_configurations/?offset=1"}"#),
-            (200, r#"{"results":[{"id":10,"name":"Critical Asset","critical":999}],"next":null}"#),
-            (200, r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#),
+            (
+                200,
+                r#"{"results":[{"id":90,"name":"Unrelated"}],"next":"http://mock/api/v2/sla_configurations/?offset=1"}"#,
+            ),
+            (
+                200,
+                r#"{"results":[{"id":10,"name":"Critical Asset","critical":999}],"next":null}"#,
+            ),
+            (
+                200,
+                r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#,
+            ),
             (201, r#"{"id":20}"#),
             (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
@@ -1539,18 +1647,31 @@ mod tests {
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":3}"#),
             // Re-resolving existing names must never edit settings, even if different.
-            (200, r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
-            (200, r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#),
+            (
+                200,
+                r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#,
+            ),
+            (
+                200,
+                r#"{"results":[{"id":10,"name":"Critical Asset"},{"id":20,"name":"Non-Critical Asset"}],"next":null}"#,
+            ),
         ]);
         let mut app = test_app(&base);
-        let config = SlaConfig::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/SLA.config.yml"))).unwrap();
+        let config = SlaConfig::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/SLA.config.yml"
+        )))
+        .unwrap();
         app.sla_mappings = config.ensure(&app.dojo).await.unwrap();
-        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"Normal"})).unwrap();
+        let machine: Machine =
+            serde_json::from_value(json!({"id":"m1", "deviceValue":"Normal"})).unwrap();
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(config.ensure(&app.dojo).await.unwrap(), app.sla_mappings);
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 15);
-        assert!(requests[..4].iter().all(|r| r.contains("/sla_configurations/")));
+        assert!(requests[..4]
+            .iter()
+            .all(|r| r.contains("/sla_configurations/")));
         assert!(requests[3].starts_with("POST /api/v2/sla_configurations/ "));
         let created: Value = serde_json::from_str(requests[3].split_once('\n').unwrap().1).unwrap();
         assert_eq!(created["name"], "Non-Critical Asset");
@@ -1558,42 +1679,74 @@ mod tests {
         assert_eq!(created["restart_sla_on_reactivation"], true);
         let patch: Value = serde_json::from_str(requests[8].split_once('\n').unwrap().1).unwrap();
         assert_eq!(patch["sla_configuration"], 20);
-        assert!(requests.iter().filter(|r| r.starts_with("PATCH")).all(|r| r.starts_with("PATCH /api/v2/products/")));
+        assert!(requests
+            .iter()
+            .filter(|r| r.starts_with("PATCH"))
+            .all(|r| r.starts_with("PATCH /api/v2/products/")));
     }
 
     #[tokio::test]
     async fn tag_sla_applies_to_active_and_inactive_products_without_redundant_patch() {
         for inactive in [false, true] {
-            let description = if inactive { product_inventory_description("old", false) } else {
-                let machine: Machine = serde_json::from_value(json!({"id":"m1","machineTags":["new tag"]})).unwrap();
+            let description = if inactive {
+                product_inventory_description("old", false)
+            } else {
+                let machine: Machine =
+                    serde_json::from_value(json!({"id":"m1","machineTags":["new tag"]})).unwrap();
                 let (base, _) = spawn_scripted_dojo(vec![]);
                 let app = test_app(&base);
-                product_inventory_description(&domain::product_description(&app.cfg.product_description, &domain::MachineDesc {
-                    machine_id: "m1", original_hostname: None, os_platform: None, os_version: None,
-                    os_architecture: None, version: None, os_build: None, health_status: machine.health_status.as_deref(),
-                    onboarding_status: None, managed_by: None,
-                }), true)
+                product_inventory_description(
+                    &domain::product_description(
+                        &app.cfg.product_description,
+                        &domain::MachineDesc {
+                            machine_id: "m1",
+                            original_hostname: None,
+                            os_platform: None,
+                            os_version: None,
+                            os_architecture: None,
+                            version: None,
+                            os_build: None,
+                            health_status: machine.health_status.as_deref(),
+                            onboarding_status: None,
+                            managed_by: None,
+                        },
+                    ),
+                    true,
+                )
             };
             let initial = json!({"description":description,"tags":["manual"],"business_criticality":"high","sla_configuration":99}).to_string();
-            let final_tags = if inactive { json!(["manual"]) } else { json!(["manual", "new_tag"]) };
+            let final_tags = if inactive {
+                json!(["manual"])
+            } else {
+                json!(["manual", "new_tag"])
+            };
             let replay = json!({"description":description,"tags":final_tags,"business_criticality":"high","sla_configuration":{"id":10}}).to_string();
-            let (base, log) = spawn_scripted_dojo(vec![(200, &initial), (200, "{}"), (200, &replay)]);
+            let (base, log) =
+                spawn_scripted_dojo(vec![(200, &initial), (200, "{}"), (200, &replay)]);
             let mut app = test_app(&base);
             app.sla_mappings = sla::SlaMappings {
                 device_values: BTreeMap::from([("high".into(), 20)]),
                 tags: vec![("manual".into(), 10), ("new_tag".into(), 30)],
             };
             app.state.machine_upsert(&mm("m1")).unwrap();
-            let machines = if inactive { vec![] } else {
-                vec![serde_json::from_value(json!({"id":"m1","deviceValue":"High","machineTags":["new tag"]})).unwrap()]
+            let machines = if inactive {
+                vec![]
+            } else {
+                vec![serde_json::from_value(
+                    json!({"id":"m1","deviceValue":"High","machineTags":["new tag"]}),
+                )
+                .unwrap()]
             };
             app.sync_inventory("first", &machines).await.unwrap();
             app.sync_inventory("second", &machines).await.unwrap();
             let requests = log.lock().unwrap();
             assert_eq!(requests.len(), 3);
-            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            let patch: Value =
+                serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
             assert_eq!(patch["sla_configuration"], 10);
-            if !inactive { assert_eq!(patch["tags"], final_tags); }
+            if !inactive {
+                assert_eq!(patch["tags"], final_tags);
+            }
         }
     }
 
@@ -1601,8 +1754,14 @@ mod tests {
     async fn recovered_product_manual_tag_overrides_device_value_before_provisioning() {
         let (base, log) = spawn_scripted_dojo(vec![
             (200, r#"{"results":[],"next":null}"#),
-            (200, r#"{"results":[{"id":1,"description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#),
-            (200, r#"{"description":"old","tags":["manual"],"sla_configuration":99}"#),
+            (
+                200,
+                r#"{"results":[{"id":1,"description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#,
+            ),
+            (
+                200,
+                r#"{"description":"old","tags":["manual"],"sla_configuration":99}"#,
+            ),
             (200, "{}"),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":2}"#),
@@ -1614,7 +1773,10 @@ mod tests {
             device_values: BTreeMap::from([("high".into(), 20)]),
             tags: vec![("manual".into(), 10)],
         };
-        let machine: Machine = serde_json::from_value(json!({"id":"m1","deviceValue":"High","machineTags":["source"]})).unwrap();
+        let machine: Machine = serde_json::from_value(
+            json!({"id":"m1","deviceValue":"High","machineTags":["source"]}),
+        )
+        .unwrap();
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 8);
@@ -1634,7 +1796,10 @@ mod tests {
             Some(json!({"id":"m1", "deviceValue":"High", "isExcluded":true})),
         ] {
             let (base, log) = spawn_scripted_dojo(vec![
-                (200, r#"{"id":1,"description":"old","business_criticality":"high","sla_configuration":99}"#),
+                (
+                    200,
+                    r#"{"id":1,"description":"old","business_criticality":"high","sla_configuration":99}"#,
+                ),
                 (200, "{}"),
             ]);
             let mut app = test_app(&base);
@@ -1642,11 +1807,15 @@ mod tests {
             let mut mapping = mm("m1");
             mapping.deactivated_at = Some(Utc::now());
             app.state.machine_upsert(&mapping).unwrap();
-            let machines: Vec<Machine> = source.into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+            let machines: Vec<Machine> = source
+                .into_iter()
+                .map(|v| serde_json::from_value(v).unwrap())
+                .collect();
             app.sync_inventory("snapshot", &machines).await.unwrap();
             let requests = log.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            let patch: Value =
+                serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
             assert_eq!(patch["sla_configuration"], 10);
             assert!(patch.get("active").is_none());
             assert!(patch.get("lifecycle").is_none());
@@ -1656,14 +1825,25 @@ mod tests {
     #[tokio::test]
     async fn inactive_device_uses_current_value_then_retains_it_when_absent() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"description":"old","business_criticality":"low","sla_configuration":20}"#),
+            (
+                200,
+                r#"{"description":"old","business_criticality":"low","sla_configuration":20}"#,
+            ),
             (200, "{}"),
-            (200, r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#),
+            (
+                200,
+                r#"{"description":"Defender inventory status: Inactive (outside active inventory)\nold\n","business_criticality":"high","sla_configuration":{"id":10}}"#,
+            ),
         ]);
         let mut app = test_app(&base);
-        app.sla_mappings.device_values.extend([("high".into(), 10), ("low".into(), 20)]);
+        app.sla_mappings
+            .device_values
+            .extend([("high".into(), 10), ("low".into(), 20)]);
         app.state.machine_upsert(&mm("m1")).unwrap();
-        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"High", "healthStatus":"Inactive"})).unwrap();
+        let machine: Machine = serde_json::from_value(
+            json!({"id":"m1", "deviceValue":"High", "healthStatus":"Inactive"}),
+        )
+        .unwrap();
         app.sync_inventory("first", &[machine]).await.unwrap();
         app.sync_inventory("second", &[]).await.unwrap();
         let requests = log.lock().unwrap();
@@ -1676,13 +1856,19 @@ mod tests {
     #[tokio::test]
     async fn unknown_current_value_does_not_use_stale_criticality_for_sla() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"description":"old","business_criticality":"high","sla_configuration":20}"#),
+            (
+                200,
+                r#"{"description":"old","business_criticality":"high","sla_configuration":20}"#,
+            ),
             (200, "{}"),
         ]);
         let mut app = test_app(&base);
         app.sla_mappings.device_values.insert("high".into(), 10);
         app.state.machine_upsert(&mm("m1")).unwrap();
-        let machine: Machine = serde_json::from_value(json!({"id":"m1", "deviceValue":"Unknown", "healthStatus":"Inactive"})).unwrap();
+        let machine: Machine = serde_json::from_value(
+            json!({"id":"m1", "deviceValue":"Unknown", "healthStatus":"Inactive"}),
+        )
+        .unwrap();
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         let requests = log.lock().unwrap();
         let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
@@ -1692,12 +1878,24 @@ mod tests {
     #[tokio::test]
     async fn environment_lookup_does_not_send_name_filter() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#),
-            (200, r#"{"results":[{"id":2,"name":"Development"}],"next":null}"#),
+            (
+                200,
+                r#"{"results":[{"id":1,"name":"Other"}],"next":"http://mock/api/v2/development_environments/?limit=1000&offset=1000"}"#,
+            ),
+            (
+                200,
+                r#"{"results":[{"id":2,"name":"Development"}],"next":null}"#,
+            ),
         ]);
         let app = test_app(&base);
-        let id = ensure_named(&app.dojo, "environment", "development_environments/", "Development")
-            .await.unwrap();
+        let id = ensure_named(
+            &app.dojo,
+            "environment",
+            "development_environments/",
+            "Development",
+        )
+        .await
+        .unwrap();
         assert_eq!(id, 2);
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -1719,9 +1917,20 @@ mod tests {
             for available in [None, Some(false), Some(true)] {
                 let row: VulnRow = serde_json::from_value(json!({
                     "deviceId":"m1", "exploitabilityLevel":level, "isExploitAvailable":available,
-                })).unwrap();
-                let p = app.build_payload(&row, &row.occurrence().unwrap(), &mm("m1"), Utc::now(), None);
-                for body in [defectdojo::create_body(&p), defectdojo::refresh_body(&p, false), defectdojo::refresh_body(&p, true)] {
+                }))
+                .unwrap();
+                let p = app.build_payload(
+                    &row,
+                    &row.occurrence().unwrap(),
+                    &mm("m1"),
+                    Utc::now(),
+                    None,
+                );
+                for body in [
+                    defectdojo::create_body(&p),
+                    defectdojo::refresh_body(&p, false),
+                    defectdojo::refresh_body(&p, true),
+                ] {
                     assert_eq!(body["known_exploited"], known_exploited, "{level:?}");
                     assert_eq!(body["verified"], verified, "{level:?}");
                 }
@@ -1752,12 +1961,10 @@ mod tests {
 
     #[tokio::test]
     async fn onboarding_filter_preserves_mappings_and_resumes_when_allowed() {
-        let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"description":"old"}"#),
-            (200, "{}"),
-        ]);
+        let (base, log) = spawn_scripted_dojo(vec![(200, r#"{"description":"old"}"#), (200, "{}")]);
         let mut app = test_app(&base);
-        app.cfg.allowed_onboarding_statuses = HashSet::from(["onboarded".into(), "canbeonboarded".into()]);
+        app.cfg.allowed_onboarding_statuses =
+            HashSet::from(["onboarded".into(), "canbeonboarded".into()]);
         let mut mapping = mm("mapped");
         mapping.snapshot = Some("previous".into());
         app.state.machine_upsert(&mapping).unwrap();
@@ -1765,7 +1972,10 @@ mod tests {
             json!({"id":"MAPPED","onboardingStatus":"Offboarded"}),
             json!({"id":"transient","onboardingStatus":"Unknown"}),
             json!({"id":"missing"}),
-        ].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+        ]
+        .into_iter()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .collect();
         let (summary, inventory) = app.sync_inventory("filtered", &machines).await.unwrap();
         assert_eq!(summary.skipped.len(), 3);
         assert_eq!(summary.synced, 0);
@@ -1775,16 +1985,34 @@ mod tests {
         assert_eq!(saved.snapshot, mapping.snapshot);
         assert!(saved.deactivated_at.is_none());
         assert!(app.state.machine_get("transient").unwrap().is_none());
-        let mappings = app.state.machine_all().unwrap().into_iter()
+        let mappings = app
+            .state
+            .machine_all()
+            .unwrap()
+            .into_iter()
             .filter(|mm| !summary.skipped.contains(&mm.machine_id.to_lowercase()))
-            .map(|mm| (mm.machine_id.to_lowercase(), mm)).collect();
-        assert!(matches!(app.resolve_machine("mapped", &inventory, &mappings), MachineResolution::Skip(_)));
+            .map(|mm| (mm.machine_id.to_lowercase(), mm))
+            .collect();
+        assert!(matches!(
+            app.resolve_machine("mapped", &inventory, &mappings),
+            MachineResolution::Skip(_)
+        ));
 
-        let returning: Machine = serde_json::from_value(json!({"id":"mapped","onboardingStatus":" CanBeOnboarded "})).unwrap();
+        let returning: Machine =
+            serde_json::from_value(json!({"id":"mapped","onboardingStatus":" CanBeOnboarded "}))
+                .unwrap();
         let (summary, _) = app.sync_inventory("allowed", &[returning]).await.unwrap();
         assert_eq!(summary.synced, 1);
         assert!(summary.skipped.is_empty());
-        assert_eq!(app.state.machine_get("mapped").unwrap().unwrap().snapshot.as_deref(), Some("allowed"));
+        assert_eq!(
+            app.state
+                .machine_get("mapped")
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .as_deref(),
+            Some("allowed")
+        );
         assert_eq!(log.lock().unwrap().len(), 2);
     }
 
@@ -1792,31 +2020,50 @@ mod tests {
     async fn product_name_collision_skips_device_and_continues_inventory() {
         let (base, log) = spawn_scripted_dojo(vec![
             (200, r#"{"description":"old"}"#),
-            (400, r#"{"name":["product with this name already exists."]}"#),
+            (
+                400,
+                r#"{"name":["product with this name already exists."]}"#,
+            ),
             (200, r#"{"description":"other product"}"#),
             (200, "{}"),
             (200, r#"{"description":"old"}"#),
             (200, "{}"),
         ]);
         let app = test_app(&base);
-        app.state.machine_upsert(&MachineMapping { product_id: 2, ..mm("other") }).unwrap();
+        app.state
+            .machine_upsert(&MachineMapping {
+                product_id: 2,
+                ..mm("other")
+            })
+            .unwrap();
         let mut mapping = mm("m1");
         mapping.original_hostname = Some("old-host".into());
         mapping.snapshot = Some("previous".into());
         app.state.machine_upsert(&mapping).unwrap();
-        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"duplicate"})).unwrap();
+        let machine: Machine =
+            serde_json::from_value(json!({"id":"m1","computerDnsName":"duplicate"})).unwrap();
         let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(summary.synced, 0);
         assert_eq!(summary.skipped, HashSet::from(["m1".into()]));
         assert_eq!(summary.deactivated, 1);
-        assert!(app.state.machine_get("other").unwrap().unwrap().deactivated_at.is_some());
+        assert!(app
+            .state
+            .machine_get("other")
+            .unwrap()
+            .unwrap()
+            .deactivated_at
+            .is_some());
         let saved = app.state.machine_get("m1").unwrap().unwrap();
         assert_eq!(saved.original_hostname, mapping.original_hostname);
         assert_eq!(saved.snapshot, mapping.snapshot);
         assert!(saved.deactivated_at.is_none());
         // The skipped Product remains retryable on the next run.
-        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"unique"})).unwrap();
-        assert_eq!(app.sync_machine(&machine, "next").await.unwrap(), (true, false));
+        let machine: Machine =
+            serde_json::from_value(json!({"id":"m1","computerDnsName":"unique"})).unwrap();
+        assert_eq!(
+            app.sync_machine(&machine, "next").await.unwrap(),
+            (true, false)
+        );
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 6);
         assert!(requests[2].starts_with("GET /api/v2/products/2/ "));
@@ -1826,7 +2073,10 @@ mod tests {
     #[tokio::test]
     async fn returning_machine_changes_description_not_product_lifecycle() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"id":1,"description":"old metadata","lifecycle":"construction"}"#),
+            (
+                200,
+                r#"{"id":1,"description":"old metadata","lifecycle":"construction"}"#,
+            ),
             (200, "{}"),
         ]);
         let app = test_app(&base);
@@ -1835,19 +2085,26 @@ mod tests {
         mapping.endpoint_id = Some(99); // rename must not PATCH this legacy ID
         mapping.deactivated_at = Some(Utc::now());
         app.state.machine_upsert(&mapping).unwrap();
-        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
+        let machine: Machine =
+            serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
         let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(summary.reactivated, 1);
         assert_eq!(summary.renamed, 1);
         let requests = log.lock().unwrap();
-        let patches: Vec<Value> = requests.iter().filter(|r| r.starts_with("PATCH "))
-            .map(|r| serde_json::from_str(r.split_once('\n').unwrap().1).unwrap()).collect();
+        let patches: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.starts_with("PATCH "))
+            .map(|r| serde_json::from_str(r.split_once('\n').unwrap().1).unwrap())
+            .collect();
         assert_eq!(requests.len(), 2); // Product GET + PATCH; no Endpoint request
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0]["name"], "host");
         assert!(patches[0].get("active").is_none());
         assert!(patches[0].get("lifecycle").is_none());
-        assert!(patches[0]["description"].as_str().unwrap().contains("Defender inventory status: Active"));
+        assert!(patches[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Defender inventory status: Active"));
         let saved = app.state.machine_get("m1").unwrap().unwrap();
         assert!(saved.deactivated_at.is_none());
         assert_eq!(saved.snapshot.as_deref(), Some("snapshot"));
@@ -1862,12 +2119,18 @@ mod tests {
             Some(json!({"id":"m1", "healthStatus":"Active", "isExcluded":true})),
         ] {
             let (base, log) = spawn_scripted_dojo(vec![
-                (200, r#"{"id":1,"description":"existing metadata","lifecycle":"production"}"#),
+                (
+                    200,
+                    r#"{"id":1,"description":"existing metadata","lifecycle":"production"}"#,
+                ),
                 (200, "{}"),
             ]);
             let app = test_app(&base);
             app.state.machine_upsert(&mm("m1")).unwrap();
-            let machines: Vec<Machine> = source.into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+            let machines: Vec<Machine> = source
+                .into_iter()
+                .map(|v| serde_json::from_value(v).unwrap())
+                .collect();
             let (summary, _) = app.sync_inventory("snapshot", &machines).await.unwrap();
             assert_eq!(summary.deactivated, 1);
             assert_eq!(summary.synced, 0);
@@ -1877,8 +2140,12 @@ mod tests {
             assert_eq!(saved.test_id, 1);
             let requests = log.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            let patch: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
-            assert_eq!(patch, json!({"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}));
+            let patch: Value =
+                serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
+            assert_eq!(
+                patch,
+                json!({"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"})
+            );
         }
     }
 
@@ -1887,7 +2154,10 @@ mod tests {
         let (base, log) = spawn_scripted_dojo(vec![
             (200, r#"{"id":1,"description":"existing metadata"}"#),
             (200, "{}"),
-            (200, r#"{"id":1,"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}"#),
+            (
+                200,
+                r#"{"id":1,"description":"Defender inventory status: Inactive (outside active inventory)\nexisting metadata\n"}"#,
+            ),
         ]);
         let app = test_app(&base);
         let mut mapping = mm("m1");
@@ -1898,7 +2168,10 @@ mod tests {
             let (summary, _) = app.sync_inventory(snapshot, &[]).await.unwrap();
             assert_eq!(summary.deactivated, 0);
         }
-        assert_eq!(app.state.machine_get("m1").unwrap().unwrap().deactivated_at, Some(old_time));
+        assert_eq!(
+            app.state.machine_get("m1").unwrap().unwrap().deactivated_at,
+            Some(old_time)
+        );
         assert_eq!(log.lock().unwrap().len(), 3); // no repeated PATCH
     }
 
@@ -1909,7 +2182,13 @@ mod tests {
         let app = test_app(&base);
         app.state.machine_upsert(&mm("m1")).unwrap();
         assert!(app.sync_inventory("snapshot", &[]).await.is_err());
-        assert!(app.state.machine_get("m1").unwrap().unwrap().deactivated_at.is_none());
+        assert!(app
+            .state
+            .machine_get("m1")
+            .unwrap()
+            .unwrap()
+            .deactivated_at
+            .is_none());
     }
 
     #[tokio::test]
@@ -1921,7 +2200,13 @@ mod tests {
         }
         let machine: Machine = serde_json::from_value(json!({"id":"m1"})).unwrap();
         assert!(app.sync_inventory("snapshot", &[machine]).await.is_err());
-        assert!(app.state.machine_get("missing").unwrap().unwrap().deactivated_at.is_none());
+        assert!(app
+            .state
+            .machine_get("missing")
+            .unwrap()
+            .unwrap()
+            .deactivated_at
+            .is_none());
         assert_eq!(log.lock().unwrap().len(), 1); // sweep never fetched missing Product
     }
 
@@ -1931,7 +2216,10 @@ mod tests {
             (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":1}"#),
-            (200, r#"{"description":"Defender inventory status: Active\nold\n"}"#),
+            (
+                200,
+                r#"{"description":"Defender inventory status: Active\nold\n"}"#,
+            ),
             (200, "{}"),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":2}"#),
@@ -1939,7 +2227,8 @@ mod tests {
             (201, r#"{"id":3}"#),
         ]);
         let app = test_app(&base);
-        let machine: Machine = serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
+        let machine: Machine =
+            serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
         let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(summary.synced, 1);
         let mapping = app.state.machine_get("m1").unwrap().unwrap();
@@ -1948,7 +2237,10 @@ mod tests {
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 9);
         let body: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
-        assert!(body["description"].as_str().unwrap().starts_with("Defender inventory status: Active\n"));
+        assert!(body["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Defender inventory status: Active\n"));
         assert!(body.get("active").is_none());
         assert!(body.get("lifecycle").is_none());
     }
@@ -1963,7 +2255,8 @@ mod tests {
         assert!(inactive.ends_with(original));
         assert_eq!(product_inventory_description(&inactive, true), active);
         let marker = domain::ownership_marker("m1");
-        let long = product_inventory_description(&format!("{}\n{marker}\n", "é".repeat(4000)), false);
+        let long =
+            product_inventory_description(&format!("{}\n{marker}\n", "é".repeat(4000)), false);
         assert!(long.len() <= PRODUCT_DESCRIPTION_MAX);
         assert!(long.contains(&marker)); // truncation must not remove ownership
         assert_eq!(product_inventory_description(&long, false), long);
@@ -2226,22 +2519,28 @@ mod tests {
             r#"{{"results":[{{"id":1,"test":7,"unique_id_from_tool":"{key_b}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}},{{"id":99,"test":7,"unique_id_from_tool":"{key_a}","active":true,"is_mitigated":false,"false_p":false,"out_of_scope":false,"risk_accepted":false}}],"next":null}}"#
         );
 
-        let (base, hits) = spawn_scripted_dojo(vec![
-            (200, &list_body),
-            (404, r#"{"detail":"Not found."}"#),
-        ]);
+        let (base, hits) =
+            spawn_scripted_dojo(vec![(200, &list_body), (404, r#"{"detail":"Not found."}"#)]);
         let app = test_app(&base);
-        let machine = MachineMapping { test_id: 7, ..mm("m-1") };
+        let machine = MachineMapping {
+            test_id: 7,
+            ..mm("m-1")
+        };
         app.state.machine_upsert(&machine).unwrap();
         // Stored id 555 is NOT in the snapshot: forces the §5.6 repair GET.
-        app.state.finding_upsert_many(&[(key_a.clone(), occ_a.clone(), Some(555))]).unwrap();
+        app.state
+            .finding_upsert_many(&[(key_a.clone(), occ_a.clone(), Some(555))])
+            .unwrap();
 
         let cache = FindingCache::from_findings(app.dojo.find_findings_by_test(7).await.unwrap());
         let mut pending = PendingFindings::default();
 
         // Repair path: 404 for 555 -> mapping dropped -> re-resolved from cache to 99.
         let stored = app.state.finding_get(&key_a).unwrap();
-        let r1 = app.resolve_remote_batched(&occ_a, stored.as_ref(), &cache, &mut pending).await.unwrap();
+        let r1 = app
+            .resolve_remote_batched(&occ_a, stored.as_ref(), &cache, &mut pending)
+            .await
+            .unwrap();
         assert_eq!(r1.unwrap().id, 99);
         pending.flush(&app.state).unwrap();
         assert_eq!(
@@ -2249,7 +2548,10 @@ mod tests {
             Some(99)
         );
         // Cache hit for an unresolvable-by-id key: no network call at all.
-        let r2 = app.resolve_remote_batched(&occ_b, None, &cache, &mut pending).await.unwrap();
+        let r2 = app
+            .resolve_remote_batched(&occ_b, None, &cache, &mut pending)
+            .await
+            .unwrap();
         assert_eq!(r2.unwrap().id, 1);
 
         let calls = hits.lock().unwrap();
@@ -2279,7 +2581,10 @@ mod tests {
             serde_json::from_value::<VulnRow>(serde_json::json!({ "deviceId": mid })).unwrap()
         };
         let rows = vec![row("B"), row("a"), row("b")];
-        assert_eq!(group_baseline_rows(&rows).unwrap(), [("a".into(), vec![1]), ("b".into(), vec![0, 2])]);
+        assert_eq!(
+            group_baseline_rows(&rows).unwrap(),
+            [("a".into(), vec![1]), ("b".into(), vec![0, 2])]
+        );
         assert!(group_baseline_rows(&[row("")]).is_err());
         assert!(partition_resolved_events(vec![], &[]).is_empty());
         let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 5).unwrap();
@@ -2295,7 +2600,11 @@ mod tests {
         assert_eq!(groups[0].1.len(), 1);
         assert_eq!(groups[1].0, "b");
         assert_eq!(
-            groups[1].1.iter().map(|r| r.event_index).collect::<Vec<_>>(),
+            groups[1]
+                .1
+                .iter()
+                .map(|r| r.event_index)
+                .collect::<Vec<_>>(),
             vec![0, 2], // per-machine order preserved
         );
     }
@@ -2323,10 +2632,7 @@ mod tests {
     async fn apply_occurrence_creates_then_refreshes_via_cache() {
         let script = vec![
             // cache build: no findings yet
-            (
-                200,
-                r#"{"results":[],"next":null}"#,
-            ),
+            (200, r#"{"results":[],"next":null}"#),
             // create
             (201, r#"{"id":77}"#),
             // refresh after the cache already holds 77
@@ -2349,15 +2655,36 @@ mod tests {
         let tuple = (event_time, "ev1".into(), "New".into());
 
         let o1 = app
-            .apply_occurrence(&row, &occ, Status::New, Some(&tuple), &mm("m1"), &mut cache, &mut pending, now)
+            .apply_occurrence(
+                &row,
+                &occ,
+                Status::New,
+                Some(&tuple),
+                &mm("m1"),
+                &mut cache,
+                &mut pending,
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(o1, EventOutcome::Created);
         pending.flush(&app.state).unwrap();
-        assert_eq!(app.state.finding_get(&key).unwrap().unwrap().finding_id, Some(77));
+        assert_eq!(
+            app.state.finding_get(&key).unwrap().unwrap().finding_id,
+            Some(77)
+        );
 
         let o2 = app
-            .apply_occurrence(&row, &occ, Status::New, None, &mm("m1"), &mut cache, &mut pending, now)
+            .apply_occurrence(
+                &row,
+                &occ,
+                Status::New,
+                None,
+                &mm("m1"),
+                &mut cache,
+                &mut pending,
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(o2, EventOutcome::Refreshed);
@@ -2376,11 +2703,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_occurrence_uses_same_run_lifecycle_state() {
-        let script = vec![
-            (200, "{}"),
-            (200, "{}"),
-            (200, "{}"),
-        ];
+        let script = vec![(200, "{}"), (200, "{}"), (200, "{}")];
         let (base, _) = spawn_scripted_dojo(script);
         let app = test_app(&base);
         let row: VulnRow = serde_json::from_value(serde_json::json!({
@@ -2448,7 +2771,11 @@ mod tests {
                 Utc::now(),
                 &[Watermark {
                     occ: occ.clone(),
-                    tuple: (ts + chrono::Duration::seconds(1), "ev0".into(), "New".into()),
+                    tuple: (
+                        ts + chrono::Duration::seconds(1),
+                        "ev0".into(),
+                        "New".into(),
+                    ),
                 }],
             )
             .unwrap();
@@ -2456,13 +2783,25 @@ mod tests {
         let mut pending = PendingFindings::default();
         let tuple = (ts, "ev1".into(), "New".into());
         let o = app
-            .apply_occurrence(&row, &occ, Status::New, Some(&tuple), &mm("m1"), &mut cache, &mut pending, ts)
+            .apply_occurrence(
+                &row,
+                &occ,
+                Status::New,
+                Some(&tuple),
+                &mm("m1"),
+                &mut cache,
+                &mut pending,
+                ts,
+            )
             .await
             .unwrap();
         assert_eq!(o, EventOutcome::Dedup);
         assert!(cache.is_none());
         assert!(pending.entries.is_empty());
-        assert!(log.lock().unwrap().is_empty(), "no HTTP calls expected for a stale event");
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "no HTTP calls expected for a stale event"
+        );
     }
 
     #[test]
@@ -2472,7 +2811,13 @@ mod tests {
             tags: vec![("Corporate_servers".into(), 10)],
         };
         let current = json!({"tags":["manual"], "description":"old", "sla_configuration":20});
-        let patch = product_patch(&current, &["Corporate_servers".into()], Some("high"), &mappings, "old");
+        let patch = product_patch(
+            &current,
+            &["Corporate_servers".into()],
+            Some("high"),
+            &mappings,
+            "old",
+        );
         assert_eq!(patch["sla_configuration"], 10);
         assert_eq!(patch["tags"], json!(["manual", "Corporate_servers"]));
     }
@@ -2480,23 +2825,50 @@ mod tests {
     #[test]
     fn product_patch_combines_changes_and_is_empty_on_replay() {
         let current = json!({"tags": ["manual"], "business_criticality": "low", "sla_configuration": 1, "description": "old"});
-        let mappings = sla::SlaMappings { device_values: BTreeMap::from([("high".into(), 2)]), tags: vec![] };
-        let patch = product_patch(&current, &["defender".into()], Some("high"), &mappings, "new");
-        assert_eq!(Value::Object(patch.clone()), json!({
-            "tags": ["manual", "defender"], "business_criticality": "high",
-            "sla_configuration": 2, "description": "new",
-        }));
-        assert!(product_patch(&Value::Object(patch), &["defender".into()], Some("high"), &mappings, "new").is_empty());
+        let mappings = sla::SlaMappings {
+            device_values: BTreeMap::from([("high".into(), 2)]),
+            tags: vec![],
+        };
+        let patch = product_patch(
+            &current,
+            &["defender".into()],
+            Some("high"),
+            &mappings,
+            "new",
+        );
+        assert_eq!(
+            Value::Object(patch.clone()),
+            json!({
+                "tags": ["manual", "defender"], "business_criticality": "high",
+                "sla_configuration": 2, "description": "new",
+            })
+        );
+        assert!(product_patch(
+            &Value::Object(patch),
+            &["defender".into()],
+            Some("high"),
+            &mappings,
+            "new"
+        )
+        .is_empty());
     }
 
     #[test]
     fn product_metadata_updates_only_changed_criticality() {
         assert_eq!(
-            Value::Object(product_metadata_patch(&json!({"business_criticality": "low"}), &[], Some("high"))),
+            Value::Object(product_metadata_patch(
+                &json!({"business_criticality": "low"}),
+                &[],
+                Some("high")
+            )),
             json!({"business_criticality": "high"})
         );
         assert_eq!(
-            Value::Object(product_metadata_patch(&json!({"business_criticality": "high"}), &[], Some("high"))),
+            Value::Object(product_metadata_patch(
+                &json!({"business_criticality": "high"}),
+                &[],
+                Some("high")
+            )),
             json!({})
         );
     }
@@ -2546,6 +2918,9 @@ mod tests {
         .unwrap();
         let fp = file_path_value(&row).unwrap();
         assert_eq!(fp.len(), FILE_PATH_MAX);
-        assert!(!fp.contains("D:\\ok"), "later paths must not follow a truncated one");
+        assert!(
+            !fp.contains("D:\\ok"),
+            "later paths must not follow a truncated one"
+        );
     }
 }

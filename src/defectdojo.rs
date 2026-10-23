@@ -47,9 +47,15 @@ fn finding_matches(v: &Value, test_id: i64, key: &str) -> bool {
 
 impl RemoteFinding {
     fn from_value(v: &Value) -> Result<RemoteFinding> {
-        let id = v.get("id").and_then(Value::as_i64).ok_or_else(|| SyncError::Protocol("finding object missing id".into()))?;
+        let id = v
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| SyncError::Protocol("finding object missing id".into()))?;
         let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let key = v.get("unique_id_from_tool").and_then(Value::as_str).map(str::to_string);
+        let key = v
+            .get("unique_id_from_tool")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         Ok(RemoteFinding {
             id,
             active: v.get("active").and_then(Value::as_bool).unwrap_or(true),
@@ -93,7 +99,10 @@ fn descriptive(p: &FindingPayload, with_mitigation: bool) -> Map<String, Value> 
         m.insert("component_version".into(), json!(c));
     }
     if let Some(cve) = &p.cve {
-        m.insert("vulnerability_ids".into(), json!([{"vulnerability_id": cve}]));
+        m.insert(
+            "vulnerability_ids".into(),
+            json!([{"vulnerability_id": cve}]),
+        );
     }
     if let Some(fp) = &p.file_path {
         m.insert("file_path".into(), json!(fp));
@@ -159,9 +168,9 @@ pub fn mitigate_body(mitigation: Option<String>) -> Value {
 }
 
 pub(crate) fn value_id(v: &Value, label: &str) -> Result<i64> {
-    v.get("id").and_then(Value::as_i64).ok_or_else(|| {
-        SyncError::Protocol(format!("{label}: response missing numeric id"))
-    })
+    v.get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| SyncError::Protocol(format!("{label}: response missing numeric id")))
 }
 
 pub(crate) fn references_id(v: &Value, field: &str, id: i64) -> bool {
@@ -173,52 +182,187 @@ pub(crate) fn references_id(v: &Value, field: &str, id: i64) -> bool {
 }
 
 fn endpoint_matches(v: &Value, host: &str, product_id: i64) -> bool {
-    v.get("host").and_then(Value::as_str) == Some(host)
-        && references_id(v, "product", product_id)
+    v.get("host").and_then(Value::as_str) == Some(host) && references_id(v, "product", product_id)
 }
 
-type Contract = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str]);
+type Contract = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
 
 const CONTRACTS: &[Contract] = &[
     ("product_types", &["name"], &["name"], &[]),
-    ("products", &["name", "prod_type"], &["name", "description", "prod_type", "tags", "business_criticality"], &["name", "description", "tags", "business_criticality", "sla_configuration"]),
-    ("sla_configurations", &[], &["name", "description", "critical", "high", "medium", "low", "enforce_critical", "enforce_high", "enforce_medium", "enforce_low", "restart_sla_on_reactivation"], &[]),
-    ("engagements", &["name", "product"], &["name", "product", "target_start", "target_end", "status"], &[]),
-    ("tests", &["engagement", "title"], &["title", "test_type", "engagement", "environment", "target_start", "target_end"], &[]),
+    (
+        "products",
+        &["name", "prod_type"],
+        &[
+            "name",
+            "description",
+            "prod_type",
+            "tags",
+            "business_criticality",
+        ],
+        &[
+            "name",
+            "description",
+            "tags",
+            "business_criticality",
+            "sla_configuration",
+        ],
+    ),
+    (
+        "sla_configurations",
+        &[],
+        &[
+            "name",
+            "description",
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "enforce_critical",
+            "enforce_high",
+            "enforce_medium",
+            "enforce_low",
+            "restart_sla_on_reactivation",
+        ],
+        &[],
+    ),
+    (
+        "engagements",
+        &["name", "product"],
+        &["name", "product", "target_start", "target_end", "status"],
+        &[],
+    ),
+    (
+        "tests",
+        &["engagement", "title"],
+        &[
+            "title",
+            "test_type",
+            "engagement",
+            "environment",
+            "target_start",
+            "target_end",
+        ],
+        &[],
+    ),
     ("test_types", &["name"], &["name"], &[]),
     ("development_environments", &[], &["name"], &[]),
-    ("findings", &["test", "unique_id_from_tool"], &["title", "description", "severity", "numerical_severity", "date", "unique_id_from_tool", "found_by", "static_finding", "dynamic_finding", "test", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "mitigation"], &["title", "description", "severity", "numerical_severity", "active", "is_mitigated", "verified", "known_exploited", "component_name", "component_version", "vulnerability_ids", "file_path", "mitigation"]),
+    (
+        "findings",
+        &["test", "unique_id_from_tool"],
+        &[
+            "title",
+            "description",
+            "severity",
+            "numerical_severity",
+            "date",
+            "unique_id_from_tool",
+            "found_by",
+            "static_finding",
+            "dynamic_finding",
+            "test",
+            "active",
+            "is_mitigated",
+            "verified",
+            "known_exploited",
+            "component_name",
+            "component_version",
+            "vulnerability_ids",
+            "file_path",
+            "mitigation",
+        ],
+        &[
+            "title",
+            "description",
+            "severity",
+            "numerical_severity",
+            "active",
+            "is_mitigated",
+            "verified",
+            "known_exploited",
+            "component_name",
+            "component_version",
+            "vulnerability_ids",
+            "file_path",
+            "mitigation",
+        ],
+    ),
 ];
 
 fn resolve_ref<'a>(root: &'a Value, value: &'a Value) -> Option<&'a Value> {
-    value.get("$ref").and_then(Value::as_str)?.strip_prefix("#/")?.split('/').try_fold(root, |node, part| node.get(part.replace("~1", "/").replace("~0", "~")))
+    value
+        .get("$ref")
+        .and_then(Value::as_str)?
+        .strip_prefix("#/")?
+        .split('/')
+        .try_fold(root, |node, part| {
+            node.get(part.replace("~1", "/").replace("~0", "~"))
+        })
 }
 
 fn operation<'a>(schema: &'a Value, resource: &str, method: &str) -> Option<&'a Value> {
     let collection = format!("/api/v2/{resource}/");
     let item = format!("/api/v2/{resource}/{{");
-    schema.get("paths")?.as_object()?.iter().find(|(path, _)| {
-        if method == "patch" { path.contains(&item) && path.ends_with("}/") } else { path.ends_with(&collection) }
-    })?.1.get(method)
+    schema
+        .get("paths")?
+        .as_object()?
+        .iter()
+        .find(|(path, _)| {
+            if method == "patch" {
+                path.contains(&item) && path.ends_with("}/")
+            } else {
+                path.ends_with(&collection)
+            }
+        })?
+        .1
+        .get(method)
 }
 
 fn schema_fields(root: &Value, schema: &Value, out: &mut HashSet<String>) {
     let schema = resolve_ref(root, schema).unwrap_or(schema);
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) { out.extend(properties.keys().cloned()); }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        out.extend(properties.keys().cloned());
+    }
     for keyword in ["allOf", "oneOf", "anyOf"] {
-        for part in schema.get(keyword).and_then(Value::as_array).into_iter().flatten() { schema_fields(root, part, out); }
+        for part in schema
+            .get(keyword)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            schema_fields(root, part, out);
+        }
     }
 }
 
 fn request_fields(root: &Value, op: &Value) -> HashSet<String> {
-    let schema = op.get("requestBody").and_then(|v| resolve_ref(root, v).or(Some(v))).and_then(|v| v.get("content")).and_then(Value::as_object).and_then(|v| v.get("application/json").or_else(|| v.values().next())).and_then(|v| v.get("schema"));
+    let schema = op
+        .get("requestBody")
+        .and_then(|v| resolve_ref(root, v).or(Some(v)))
+        .and_then(|v| v.get("content"))
+        .and_then(Value::as_object)
+        .and_then(|v| v.get("application/json").or_else(|| v.values().next()))
+        .and_then(|v| v.get("schema"));
     let mut fields = HashSet::new();
-    if let Some(schema) = schema { schema_fields(root, schema, &mut fields); }
+    if let Some(schema) = schema {
+        schema_fields(root, schema, &mut fields);
+    }
     fields
 }
 
 fn query_parameters(root: &Value, op: &Value) -> HashSet<String> {
-    op.get("parameters").and_then(Value::as_array).into_iter().flatten().filter_map(|v| resolve_ref(root, v).or(Some(v))).filter(|v| v.get("in").and_then(Value::as_str) == Some("query")).filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+    op.get("parameters")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| resolve_ref(root, v).or(Some(v)))
+        .filter(|v| v.get("in").and_then(Value::as_str) == Some("query"))
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// Legacy Endpoints are optional as a whole. A read-only compatibility API or
@@ -234,7 +378,9 @@ fn supports_legacy_endpoints(schema: &Value) -> bool {
         ("findings", "post", &["endpoints"]),
         ("findings", "patch", &["endpoints"]),
     ];
-    ["host", "product"].iter().all(|field| query.contains(*field))
+    ["host", "product"]
+        .iter()
+        .all(|field| query.contains(*field))
         && writes.iter().all(|(resource, method, expected)| {
             operation(schema, resource, method).is_some_and(|op| {
                 let fields = request_fields(schema, op);
@@ -246,17 +392,48 @@ fn supports_legacy_endpoints(schema: &Value) -> bool {
 fn validate_contracts(schema: &Value) -> Result<()> {
     let mut errors = Vec::new();
     for (resource, filters, post_fields, patch_fields) in CONTRACTS {
-        let Some(get) = operation(schema, resource, "get") else { errors.push(format!("GET /api/v2/{resource}/ missing")); continue };
+        let Some(get) = operation(schema, resource, "get") else {
+            errors.push(format!("GET /api/v2/{resource}/ missing"));
+            continue;
+        };
         let query = query_parameters(schema, get);
-        for filter in *filters { if !query.contains(*filter) { errors.push(format!("GET /api/v2/{resource}/ missing query filter '{filter}'")); } }
+        for filter in *filters {
+            if !query.contains(*filter) {
+                errors.push(format!(
+                    "GET /api/v2/{resource}/ missing query filter '{filter}'"
+                ));
+            }
+        }
         for (method, expected) in [("post", *post_fields), ("patch", *patch_fields)] {
-            if expected.is_empty() { continue; }
-            let Some(op) = operation(schema, resource, method) else { errors.push(format!("{} /api/v2/{resource}/ missing", method.to_uppercase())); continue };
+            if expected.is_empty() {
+                continue;
+            }
+            let Some(op) = operation(schema, resource, method) else {
+                errors.push(format!(
+                    "{} /api/v2/{resource}/ missing",
+                    method.to_uppercase()
+                ));
+                continue;
+            };
             let actual = request_fields(schema, op);
-            for field in expected { if !actual.contains(*field) { errors.push(format!("{} /api/v2/{resource}/ payload missing field '{field}'", method.to_uppercase())); } }
+            for field in expected {
+                if !actual.contains(*field) {
+                    errors.push(format!(
+                        "{} /api/v2/{resource}/ payload missing field '{field}'",
+                        method.to_uppercase()
+                    ));
+                }
+            }
         }
     }
-    if errors.is_empty() { Ok(()) } else { Err(SyncError::Config(format!("DefectDojo OpenAPI contract incompatible:\n{}", errors.join("\n")))) }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(SyncError::Config(format!(
+            "DefectDojo OpenAPI contract incompatible:\n{}",
+            errors.join("\n")
+        )))
+    }
 }
 
 impl DojoClient {
@@ -273,7 +450,11 @@ impl DojoClient {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}/api/v2/{}", self.base.as_str().trim_end_matches('/'), path)
+        format!(
+            "{}/api/v2/{}",
+            self.base.as_str().trim_end_matches('/'),
+            path
+        )
     }
 
     fn auth(&self) -> String {
@@ -283,7 +464,10 @@ impl DojoClient {
     async fn get_json(&self, url: &str, label: &str) -> Result<Value> {
         let auth = self.auth();
         let resp = http::send_with_retry("defectdojo", self.max_attempts, || {
-            self.http.get(url).header(AUTHORIZATION, &auth).header(reqwest::header::ACCEPT, "application/json")
+            self.http
+                .get(url)
+                .header(AUTHORIZATION, &auth)
+                .header(reqwest::header::ACCEPT, "application/json")
         })
         .await?;
         let status = resp.status();
@@ -291,19 +475,29 @@ impl DojoClient {
             return Err(SyncError::NotFound(format!("GET {label}: 404")));
         }
         if !status.is_success() {
-            return Err(SyncError::DefectDojo(format!("GET {label} failed: HTTP {}", status.as_u16())));
+            return Err(SyncError::DefectDojo(format!(
+                "GET {label} failed: HTTP {}",
+                status.as_u16()
+            )));
         }
         http::json_body(resp, label).await
     }
 
     pub async fn check_auth(&self) -> Result<()> {
-        self.get_json(&format!("{}?limit=1", self.url("product_types/")), "product_types").await.map(|_| ())
+        self.get_json(
+            &format!("{}?limit=1", self.url("product_types/")),
+            "product_types",
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Validate mandatory contracts and select optional Endpoint support before
     /// provisioning. Permission failures later are errors, not feature detection.
     pub async fn validate_schema(&mut self) -> Result<()> {
-        let schema = self.get_json(&self.url("oa3/schema/"), "OpenAPI schema").await?;
+        let schema = self
+            .get_json(&self.url("oa3/schema/"), "OpenAPI schema")
+            .await?;
         validate_contracts(&schema)?;
         self.legacy_endpoints = supports_legacy_endpoints(&schema);
         if !self.legacy_endpoints {
@@ -319,7 +513,8 @@ impl DojoClient {
 
     /// §3.4 DRF pagination: all pages consumed unless uniqueness contract holds.
     pub async fn list_all(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>> {
-        let mut url = Url::parse(&self.url(path)).map_err(|e| SyncError::Protocol(format!("bad DefectDojo URL: {e}")))?;
+        let mut url = Url::parse(&self.url(path))
+            .map_err(|e| SyncError::Protocol(format!("bad DefectDojo URL: {e}")))?;
         {
             let mut qp = url.query_pairs_mut();
             for (k, v) in params {
@@ -338,12 +533,16 @@ impl DojoClient {
             }
             match v.get("next").and_then(Value::as_str) {
                 Some(next) => {
-                    current = http::validate_next_link(next, &self.base, &mut seen)?.as_str().to_string();
+                    current = http::validate_next_link(next, &self.base, &mut seen)?
+                        .as_str()
+                        .to_string();
                 }
                 None => return Ok(out),
             }
         }
-        Err(SyncError::Abort(format!("DefectDojo pagination cap reached for {path}")))
+        Err(SyncError::Abort(format!(
+            "DefectDojo pagination cap reached for {path}"
+        )))
     }
 
     /// §3.5 lookup-then-create with post-failure natural-key reconciliation.
@@ -366,11 +565,14 @@ impl DojoClient {
         match matches.len() {
             1 => return value_id(matches[0], label),
             n if n > 1 => {
-                return Err(SyncError::Abort(format!("ambiguous {label} lookup: {n} matching objects"))); // §3.5
+                return Err(SyncError::Abort(format!(
+                    "ambiguous {label} lookup: {n} matching objects"
+                ))); // §3.5
             }
             _ => {}
         }
-        self.post_with_reconciliation(label, path, params, body, &owned).await
+        self.post_with_reconciliation(label, path, params, body, &owned)
+            .await
     }
 
     async fn post_with_reconciliation<F>(
@@ -396,7 +598,11 @@ impl DojoClient {
                     match matches.len() {
                         1 => return value_id(matches[0], label),
                         0 => continue,
-                        n => return Err(SyncError::Abort(format!("ambiguous {label} after retry: {n} matching objects"))),
+                        n => {
+                            return Err(SyncError::Abort(format!(
+                                "ambiguous {label} after retry: {n} matching objects"
+                            )))
+                        }
                     }
                 }
                 Err(e) => return Err(e),
@@ -407,10 +613,19 @@ impl DojoClient {
     /// Single POST attempt. Transient failures surface as `Transient` so the
     /// caller reconciles before retrying (§8.3).
     async fn post_once(&self, path: &str, body: &Value) -> Result<Value> {
-        let resp = match self.http.post(self.url(path)).header(AUTHORIZATION, self.auth()).json(body).send().await {
+        let resp = match self
+            .http
+            .post(self.url(path))
+            .header(AUTHORIZATION, self.auth())
+            .json(body)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
-                return Err(SyncError::Transient(format!("POST {path}: transport error")))
+                return Err(SyncError::Transient(format!(
+                    "POST {path}: transport error"
+                )))
             }
             Err(e) => return Err(SyncError::Http(e)),
         };
@@ -435,7 +650,10 @@ impl DojoClient {
         let auth = self.auth();
         let url = self.url(path);
         let resp = http::send_with_retry("defectdojo", self.max_attempts, || {
-            self.http.patch(&url).header(AUTHORIZATION, &auth).json(body)
+            self.http
+                .patch(&url)
+                .header(AUTHORIZATION, &auth)
+                .json(body)
         })
         .await?;
         let status = resp.status();
@@ -447,16 +665,22 @@ impl DojoClient {
             if status == reqwest::StatusCode::BAD_REQUEST
                 && path.starts_with("products/")
                 && body.get("name").is_some()
-                && serde_json::from_str::<Value>(&text).ok()
+                && serde_json::from_str::<Value>(&text)
+                    .ok()
                     .and_then(|v| v.get("name").and_then(Value::as_array).cloned())
-                    .is_some_and(|errors| errors.iter().any(|error| {
-                        error.as_str() == Some("product with this name already exists.")
-                    }))
+                    .is_some_and(|errors| {
+                        errors.iter().any(|error| {
+                            error.as_str() == Some("product with this name already exists.")
+                        })
+                    })
             {
                 return Err(SyncError::ProductNameConflict);
             }
             let snippet = truncate_utf8(&text, 500);
-            return Err(SyncError::DefectDojo(format!("PATCH {path} failed: HTTP {}: {snippet}", status.as_u16())));
+            return Err(SyncError::DefectDojo(format!(
+                "PATCH {path} failed: HTTP {}: {snippet}",
+                status.as_u16()
+            )));
         }
         Ok(())
     }
@@ -466,7 +690,10 @@ impl DojoClient {
         if !self.legacy_endpoints {
             return Ok(None);
         }
-        let params = [("host", host.to_string()), ("product", product_id.to_string())];
+        let params = [
+            ("host", host.to_string()),
+            ("product", product_id.to_string()),
+        ];
         let body = json!({ "host": host, "product": product_id });
         self.lookup_or_create("endpoint", "endpoints/", &params, &body, |v| {
             endpoint_matches(v, host, product_id)
@@ -480,7 +707,11 @@ impl DojoClient {
         if !self.legacy_endpoints {
             return Ok(());
         }
-        self.patch(&format!("endpoints/{}/", endpoint_id), &json!({ "host": host })).await
+        self.patch(
+            &format!("endpoints/{}/", endpoint_id),
+            &json!({ "host": host }),
+        )
+        .await
     }
 
     pub async fn get_product(&self, id: i64) -> Result<Value> {
@@ -489,14 +720,18 @@ impl DojoClient {
     }
 
     pub async fn get_finding(&self, id: i64) -> Result<RemoteFinding> {
-        let v = self.get_json(&self.url(&format!("findings/{id}/")), "finding").await?;
+        let v = self
+            .get_json(&self.url(&format!("findings/{id}/")), "finding")
+            .await?;
         RemoteFinding::from_value(&v)
     }
 
     /// All Findings for one Test. Re-scoped client-side on the test id because
     /// server-side filters are best-effort (§3.2). Caller matches keys in memory.
     pub async fn find_findings_by_test(&self, test_id: i64) -> Result<Vec<RemoteFinding>> {
-        let rows = self.list_all("findings/", &[("test", test_id.to_string())]).await?;
+        let rows = self
+            .list_all("findings/", &[("test", test_id.to_string())])
+            .await?;
         rows.iter()
             .filter(|v| v.get("test").and_then(Value::as_i64) == Some(test_id))
             .map(RemoteFinding::from_value)
@@ -506,7 +741,10 @@ impl DojoClient {
     /// Create after the caller's scoped lookup proved absence; reconcile only
     /// after a transient POST failure before retrying.
     pub async fn create_finding(&self, test_id: i64, key: &str, body: &Value) -> Result<i64> {
-        let params = vec![("test", test_id.to_string()), ("unique_id_from_tool", key.to_string())];
+        let params = vec![
+            ("test", test_id.to_string()),
+            ("unique_id_from_tool", key.to_string()),
+        ];
         self.post_with_reconciliation("finding", "findings/", &params, body, &|v| {
             finding_matches(v, test_id, key)
         })
@@ -516,8 +754,8 @@ impl DojoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use crate::test_support::{spawn_scripted_dojo, test_config, test_http};
+    use serde_json::json;
 
     fn deployed_schema() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/defectdojo-3.1.101.json")).unwrap()
@@ -526,13 +764,19 @@ mod tests {
     /// The captured fixture predates SLA sync and omits the SLA contracts.
     /// Supplement it synthetically rather than claiming these were captured.
     fn with_sla_schema(mut schema: Value) -> Value {
-        let fields = CONTRACTS.iter().find(|c| c.0 == "sla_configurations").unwrap().2;
-        let properties: Map<String, Value> = fields.iter().map(|f| ((*f).into(), json!({}))).collect();
+        let fields = CONTRACTS
+            .iter()
+            .find(|c| c.0 == "sla_configurations")
+            .unwrap()
+            .2;
+        let properties: Map<String, Value> =
+            fields.iter().map(|f| ((*f).into(), json!({}))).collect();
         schema["paths"]["/api/v2/sla_configurations/"] = json!({
             "get": {},
             "post": {"requestBody": {"content": {"application/json": {"schema": {"properties": properties}}}}}
         });
-        schema["components"]["schemas"]["PatchedProductRequest"]["properties"]["sla_configuration"] = json!({"type": "integer"});
+        schema["components"]["schemas"]["PatchedProductRequest"]["properties"]
+            ["sla_configuration"] = json!({"type": "integer"});
         schema
     }
 
@@ -563,8 +807,14 @@ mod tests {
         // Required Finding fields remain strict, even with optional Endpoints off.
         for model in ["FindingCreateRequest", "PatchedFindingRequest"] {
             let mut broken = schema.clone();
-            broken["components"]["schemas"][model]["properties"].as_object_mut().unwrap().remove("active");
-            assert!(validate_contracts(&broken).unwrap_err().to_string().contains("missing field 'active'"));
+            broken["components"]["schemas"][model]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("active");
+            assert!(validate_contracts(&broken)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field 'active'"));
         }
     }
 
@@ -573,21 +823,33 @@ mod tests {
         let schema = legacy_schema();
         validate_contracts(&schema).unwrap();
         assert!(supports_legacy_endpoints(&schema));
-        for (path, method) in [("/api/v2/endpoints/", "post"), ("/api/v2/endpoints/{id}/", "patch")] {
+        for (path, method) in [
+            ("/api/v2/endpoints/", "post"),
+            ("/api/v2/endpoints/{id}/", "patch"),
+        ] {
             let mut partial = schema.clone();
-            partial["paths"][path].as_object_mut().unwrap().remove(method);
+            partial["paths"][path]
+                .as_object_mut()
+                .unwrap()
+                .remove(method);
             assert!(!supports_legacy_endpoints(&partial));
         }
         for model in ["FindingCreateRequest", "PatchedFindingRequest"] {
             let mut partial = schema.clone();
-            partial["components"]["schemas"][model]["properties"].as_object_mut().unwrap().remove("endpoints");
+            partial["components"]["schemas"][model]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("endpoints");
             assert!(!supports_legacy_endpoints(&partial));
         }
     }
 
     #[tokio::test]
     async fn startup_schema_selects_endpoint_mode_for_all_clones() {
-        for (schema, enabled) in [(with_sla_schema(deployed_schema()), false), (legacy_schema(), true)] {
+        for (schema, enabled) in [
+            (with_sla_schema(deployed_schema()), false),
+            (legacy_schema(), true),
+        ] {
             let (base, log) = spawn_scripted_dojo(vec![(200, &schema.to_string())]);
             let mut client = DojoClient::new(test_http(), &test_config(&base));
             assert_eq!(client.endpoint_id(Some(99)), None); // safe before validation
@@ -611,11 +873,24 @@ mod tests {
         let mut paths = serde_json::Map::new();
         let mut schemas = serde_json::Map::new();
         for (resource, filters, post_fields, patch_fields) in CONTRACTS {
-            let parameters: Vec<Value> = filters.iter().map(|name| json!({"in": "query", "name": name})).collect();
+            let parameters: Vec<Value> = filters
+                .iter()
+                .map(|name| json!({"in": "query", "name": name}))
+                .collect();
             let request = || json!({"requestBody": {"content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{resource}")}}}}});
-            paths.insert(format!("/api/v2/{resource}/"), json!({"get": {"parameters": parameters}, "post": request()}));
-            paths.insert(format!("/api/v2/{resource}/{{id}}/"), json!({"patch": request()}));
-            let properties: serde_json::Map<String, Value> = post_fields.iter().chain(patch_fields.iter()).map(|field| ((*field).to_string(), json!({}))).collect();
+            paths.insert(
+                format!("/api/v2/{resource}/"),
+                json!({"get": {"parameters": parameters}, "post": request()}),
+            );
+            paths.insert(
+                format!("/api/v2/{resource}/{{id}}/"),
+                json!({"patch": request()}),
+            );
+            let properties: serde_json::Map<String, Value> = post_fields
+                .iter()
+                .chain(patch_fields.iter())
+                .map(|field| ((*field).to_string(), json!({})))
+                .collect();
             schemas.insert(resource.to_string(), json!({"properties": properties}));
         }
         let schema = json!({"paths": paths, "components": {"schemas": schemas}});
@@ -643,7 +918,10 @@ mod tests {
     async fn create_finding_posts_without_repeating_the_completed_lookup() {
         let (base, log) = spawn_scripted_dojo(vec![(201, r#"{"id":42}"#)]);
         let client = DojoClient::new(test_http(), &test_config(&base));
-        let id = client.create_finding(7, "k1", &json!({"test": 7})).await.unwrap();
+        let id = client
+            .create_finding(7, "k1", &json!({"test": 7}))
+            .await
+            .unwrap();
         assert_eq!(id, 42);
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -653,11 +931,41 @@ mod tests {
     #[tokio::test]
     async fn only_product_rename_uniqueness_errors_are_classified_as_skippable() {
         for (status, path, request, response, conflict) in [
-            (400, "products/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, true),
-            (400, "products/478/", json!({"name":"duplicate"}), r#"{"name":["This field may not be blank."]}"#, false),
-            (400, "products/478/", json!({"description":"new"}), r#"{"name":["product with this name already exists."]}"#, false),
-            (403, "products/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, false),
-            (400, "findings/478/", json!({"name":"duplicate"}), r#"{"name":["product with this name already exists."]}"#, false),
+            (
+                400,
+                "products/478/",
+                json!({"name":"duplicate"}),
+                r#"{"name":["product with this name already exists."]}"#,
+                true,
+            ),
+            (
+                400,
+                "products/478/",
+                json!({"name":"duplicate"}),
+                r#"{"name":["This field may not be blank."]}"#,
+                false,
+            ),
+            (
+                400,
+                "products/478/",
+                json!({"description":"new"}),
+                r#"{"name":["product with this name already exists."]}"#,
+                false,
+            ),
+            (
+                403,
+                "products/478/",
+                json!({"name":"duplicate"}),
+                r#"{"name":["product with this name already exists."]}"#,
+                false,
+            ),
+            (
+                400,
+                "findings/478/",
+                json!({"name":"duplicate"}),
+                r#"{"name":["product with this name already exists."]}"#,
+                false,
+            ),
         ] {
             let (base, _) = spawn_scripted_dojo(vec![(status, response)]);
             let client = DojoClient::new(test_http(), &test_config(&base));
@@ -668,14 +976,15 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_403_is_an_error_when_schema_advertises_support() {
-        let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"results":[],"next":null}"#),
-            (403, ""),
-        ]);
+        let (base, log) =
+            spawn_scripted_dojo(vec![(200, r#"{"results":[],"next":null}"#), (403, "")]);
         let mut client = DojoClient::new(test_http(), &test_config(&base));
         client.legacy_endpoints = true;
 
-        assert!(matches!(client.create_endpoint("host", 7).await, Err(SyncError::Forbidden(_))));
+        assert!(matches!(
+            client.create_endpoint("host", 7).await,
+            Err(SyncError::Forbidden(_))
+        ));
         assert!(client.legacy_endpoints);
         let requests = log.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -685,14 +994,26 @@ mod tests {
 
     #[test]
     fn endpoint_scoped_key_client_side() {
-        assert!(endpoint_matches(&json!({"host": "a", "product": 7}), "a", 7));
+        assert!(endpoint_matches(
+            &json!({"host": "a", "product": 7}),
+            "a",
+            7
+        ));
         assert!(endpoint_matches(
             &json!({"host": "a", "product": {"id": 7}}),
             "a",
             7
         ));
-        assert!(!endpoint_matches(&json!({"host": "a", "product": 8}), "a", 7));
-        assert!(!endpoint_matches(&json!({"host": "b", "product": 7}), "a", 7));
+        assert!(!endpoint_matches(
+            &json!({"host": "a", "product": 8}),
+            "a",
+            7
+        ));
+        assert!(!endpoint_matches(
+            &json!({"host": "b", "product": 7}),
+            "a",
+            7
+        ));
     }
 
     #[test]
@@ -703,7 +1024,7 @@ mod tests {
         assert!(finding_matches(&a, 7, "k1"));
         assert!(!finding_matches(&b, 7, "k1")); // same test, different key
         assert!(!finding_matches(&c, 7, "k1")); // same key, different test
-        // Missing fields never match (server ignored our filters → list rows).
+                                                // Missing fields never match (server ignored our filters → list rows).
         assert!(!finding_matches(&json!({"id": 4}), 7, "k1"));
     }
 
@@ -748,7 +1069,10 @@ mod tests {
         p.known_exploited = true;
         let b = refresh_body(&p, false);
         assert_eq!(b["known_exploited"], true);
-        assert!(b.get("static_finding").is_none(), "static_finding is set at creation only");
+        assert!(
+            b.get("static_finding").is_none(),
+            "static_finding is set at creation only"
+        );
     }
 
     #[test]

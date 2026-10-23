@@ -541,12 +541,8 @@ mod tests {
 
     #[test]
     fn parse_rows_reports_global_row_index() {
-        let rows: Vec<Value> =
-            serde_json::from_str(r#"[{"id":"a"},{"id":123}]"#).unwrap();
+        let rows: Vec<Value> = serde_json::from_str(r#"[{"id":"a"},{"id":123}]"#).unwrap();
         let err = parse_rows::<Machine>(&rows, 5, "machine").unwrap_err();
-        assert!(
-            err.to_string().contains("machine row 6"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("machine row 6"), "got: {err}");
     }
 }
