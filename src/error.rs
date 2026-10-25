@@ -30,6 +30,8 @@ pub enum SyncError {
     Http(#[from] reqwest::Error),
     #[error("state database error: {0}")]
     State(#[from] rusqlite::Error),
+    #[error("state file error: {0}")]
+    StateFile(String),
 }
 
 pub type Result<T> = std::result::Result<T, SyncError>;
@@ -50,6 +52,6 @@ pub fn safe_code(e: &SyncError) -> &'static str {
         SyncError::Abort(_) => "abort",
         SyncError::Data(_) => "corrupt_state",
         SyncError::Http(_) => "http_transport",
-        SyncError::State(_) => "state_db",
+        SyncError::State(_) | SyncError::StateFile(_) => "state_db",
     }
 }

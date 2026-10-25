@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -121,9 +122,26 @@ pub struct Watermark {
 }
 
 #[cfg(unix)]
-fn chmod_0600(p: &Path) {
+fn chmod_0600(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| SyncError::StateFile(format!("cannot restrict {}: {e}", path.display())))
+}
+
+fn prepare_state_db(path: &Path) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _file = options
+        .open(path)
+        .map_err(|e| SyncError::StateFile(format!("cannot open {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    chmod_0600(path)?;
+    Ok(())
 }
 
 fn parse_stored(s: &str) -> Result<DateTime<Utc>> {
@@ -138,6 +156,7 @@ fn parse_opt(s: Option<String>) -> Result<Option<DateTime<Utc>>> {
 
 impl State {
     pub fn open(path: &Path) -> Result<State> {
+        prepare_state_db(path)?;
         let conn = Connection::open(path)?;
         let s = Self::init(conn)?;
         // WAL/SHM siblings are created by the first write (migrations); chmod
@@ -145,13 +164,12 @@ impl State {
         // at umask permissions until the next run.
         #[cfg(unix)]
         {
-            chmod_0600(path);
             for suffix in ["-wal", "-shm"] {
                 let mut p = path.as_os_str().to_os_string();
                 p.push(suffix);
                 let p = PathBuf::from(p);
                 if p.exists() {
-                    chmod_0600(&p);
+                    chmod_0600(&p)?;
                 }
             }
         }
@@ -542,6 +560,37 @@ mod tests {
             },
             tuple: (ts(h), format!("ev-{h}"), "New".into()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_is_private_before_sqlite_initialization() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("dxdds-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("state.sqlite");
+        prepare_state_db(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "database must be private before SQLite opens it"
+        );
+        let state = State::open(&path).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut sibling = path.as_os_str().to_os_string();
+            sibling.push(suffix);
+            let sibling = PathBuf::from(sibling);
+            if sibling.exists() {
+                assert_eq!(
+                    std::fs::metadata(sibling).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

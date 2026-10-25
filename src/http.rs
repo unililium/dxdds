@@ -1,6 +1,7 @@
 //! Shared HTTP retry layer, pagination-link validation, JSON protocol checks.
 //! The retry layer inspects raw status/headers before error conversion (§8.2).
 
+use chrono::{DateTime, Utc};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
@@ -23,15 +24,52 @@ pub fn backoff_delay(failed_attempt: u32) -> Duration {
     Duration::from_millis(jitter)
 }
 
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+fn retry_after_value(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    let delay = match value.parse::<u64>() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => {
+            let at = DateTime::parse_from_rfc2822(value)
+                .ok()?
+                .with_timezone(&Utc);
+            at.signed_duration_since(now).to_std().unwrap_or_default()
+        }
+    };
+    Some(delay.min(MAX_RETRY_DELAY))
+}
+
 pub fn retry_after(resp: &Response) -> Option<Duration> {
-    resp.headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+    retry_after_value(
+        resp.headers()
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?,
+        Utc::now(),
+    )
+}
+
+pub fn paged_results<'a>(
+    page: &'a Value,
+    items_field: &str,
+    next_field: &str,
+    label: &str,
+) -> Result<(&'a [Value], Option<&'a str>)> {
+    let items = page
+        .get(items_field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| SyncError::Protocol(format!("{label}: page missing {items_field} array")))?;
+    let next = match page.get(next_field) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(next)) => Some(next.as_str()),
+        Some(_) => {
+            return Err(SyncError::Protocol(format!(
+                "{label}: pagination link {next_field} must be a string or null"
+            )))
+        }
+    };
+    Ok((items, next))
 }
 
 /// Retry policy for idempotent requests (GET/PATCH, token POST).
@@ -147,6 +185,38 @@ mod tests {
             assert!(d <= Duration::from_secs(60));
         }
         assert!(backoff_delay(1) <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn retry_after_is_capped_and_accepts_http_dates() {
+        use chrono::{TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            retry_after_value("18446744073709551615", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            retry_after_value("Thu, 01 Jan 2026 00:00:30 GMT", now),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(retry_after_value("not-a-delay", now), None);
+    }
+
+    #[test]
+    fn pagination_envelopes_require_arrays_and_valid_next_links() {
+        let page = serde_json::json!({"value": [], "@odata.nextLink": null});
+        assert!(paged_results(&page, "value", "@odata.nextLink", "defender").is_ok());
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"value": {}, "@odata.nextLink": null}),
+            serde_json::json!({"value": [], "@odata.nextLink": 42}),
+        ] {
+            assert!(
+                paged_results(&malformed, "value", "@odata.nextLink", "defender").is_err(),
+                "accepted malformed page: {malformed}"
+            );
+        }
     }
 
     #[test]

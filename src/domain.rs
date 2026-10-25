@@ -254,6 +254,8 @@ pub struct Event {
     pub id: String,
     pub status: Status,
     pub index: usize,
+    pub rbac_group: Option<String>,
+    pub comparison_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -264,9 +266,17 @@ pub struct ResolvedEvent {
     pub tuple: EventTuple,
 }
 
-/// Sort by (ts, id, status) and resolve same-(occurrence, ts) groups (§5.2, §2.6).
-/// A group containing both Fixed and New/Updated is an RBAC move: the New
-/// representation wins, the pair counts as one transition, Finding stays active.
+fn is_rbac_pair(a: &Event, b: &Event) -> bool {
+    a.comparison_hash == b.comparison_hash
+        && a.rbac_group != b.rbac_group
+        && matches!(
+            (a.status, b.status),
+            (Status::Fixed, Status::New) | (Status::New, Status::Fixed)
+        )
+}
+
+/// Sort by (ts, id, status), collapsing only verified RBAC Fixed/New pairs.
+/// Other events at the same timestamp remain distinct and ordered (§5.2, §2.6).
 pub fn resolve_events(mut events: Vec<Event>) -> Vec<ResolvedEvent> {
     events
         .sort_by(|a, b| (&a.ts, &a.id, a.status.as_str()).cmp(&(&b.ts, &b.id, b.status.as_str())));
@@ -274,29 +284,45 @@ pub fn resolve_events(mut events: Vec<Event>) -> Vec<ResolvedEvent> {
     for (i, e) in events.iter().enumerate() {
         groups.entry((e.key.clone(), e.ts)).or_default().push(i);
     }
-    let mut seen: HashSet<(String, DateTime<Utc>)> = HashSet::new();
     let mut out = Vec::new();
-    for e in &events {
-        let gkey = (e.key.clone(), e.ts);
-        if !seen.insert(gkey.clone()) {
-            continue;
+    for idxs in groups.values() {
+        let mut consumed = HashSet::new();
+        for (position, &current) in idxs.iter().enumerate() {
+            if !consumed.insert(position) {
+                continue;
+            }
+            let pair = idxs.iter().enumerate().skip(position + 1).find(
+                |(candidate_position, candidate)| {
+                    !consumed.contains(candidate_position)
+                        && is_rbac_pair(&events[current], &events[**candidate])
+                },
+            );
+            let (chosen, rbac_move) = match pair {
+                Some((pair_position, &candidate)) => {
+                    consumed.insert(pair_position);
+                    (
+                        if events[current].status == Status::New {
+                            current
+                        } else {
+                            candidate
+                        },
+                        true,
+                    )
+                }
+                None => (current, false),
+            };
+            let event = &events[chosen];
+            out.push(ResolvedEvent {
+                event_index: event.index,
+                status: event.status,
+                rbac_move,
+                tuple: (
+                    event.ts,
+                    event.id.clone(),
+                    event.status.as_str().to_string(),
+                ),
+            });
         }
-        let idxs = &groups[&gkey];
-        let has_fixed = idxs.iter().any(|&k| events[k].status == Status::Fixed);
-        let new_pos = idxs
-            .iter()
-            .rposition(|&k| events[k].status != Status::Fixed);
-        let (chosen, rbac_move) = match (has_fixed, new_pos) {
-            (true, Some(p)) => (idxs[p], true),
-            _ => (*idxs.last().expect("non-empty group"), false),
-        };
-        let ce = &events[chosen];
-        out.push(ResolvedEvent {
-            event_index: ce.index,
-            status: ce.status,
-            rbac_move,
-            tuple: (ce.ts, ce.id.clone(), ce.status.as_str().to_string()),
-        });
     }
     out.sort_by(|a, b| a.tuple.cmp(&b.tuple));
     out
@@ -683,6 +709,8 @@ mod tests {
                 id: "1".into(),
                 status: Status::Fixed,
                 index: 0,
+                rbac_group: Some("old".into()),
+                comparison_hash: "same".into(),
             },
             Event {
                 key: "k".into(),
@@ -690,6 +718,8 @@ mod tests {
                 id: "2".into(),
                 status: Status::New,
                 index: 1,
+                rbac_group: Some("new".into()),
+                comparison_hash: "same".into(),
             },
         ];
         let r = resolve_events(evs);
@@ -710,6 +740,8 @@ mod tests {
                 id: "9".into(),
                 status: Status::Updated,
                 index: 0,
+                rbac_group: None,
+                comparison_hash: "b".into(),
             },
             Event {
                 key: "a".into(),
@@ -717,6 +749,8 @@ mod tests {
                 id: "2".into(),
                 status: Status::New,
                 index: 1,
+                rbac_group: None,
+                comparison_hash: "a".into(),
             },
             Event {
                 key: "a".into(),
@@ -724,13 +758,46 @@ mod tests {
                 id: "1".into(),
                 status: Status::New,
                 index: 2,
+                rbac_group: None,
+                comparison_hash: "a".into(),
             },
         ];
         let r = resolve_events(evs);
-        assert_eq!(r.len(), 2);
-        assert_eq!(r[0].tuple.1, "2"); // same (key,ts): highest event id wins
-        assert_eq!(r[1].tuple.1, "9"); // global order by tuple
-        assert!(!r[0].rbac_move);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].tuple.1, "1");
+        assert_eq!(r[1].tuple.1, "2");
+        assert_eq!(r[2].tuple.1, "9"); // global order by tuple
+        assert!(r.iter().all(|event| !event.rbac_move));
+    }
+
+    #[test]
+    fn fixed_and_new_without_rbac_difference_remain_ordered_events() {
+        let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 5).unwrap();
+        let evs = vec![
+            Event {
+                key: "k".into(),
+                ts,
+                id: "1".into(),
+                status: Status::Fixed,
+                index: 0,
+                rbac_group: Some("same-group".into()),
+                comparison_hash: "same".into(),
+            },
+            Event {
+                key: "k".into(),
+                ts,
+                id: "2".into(),
+                status: Status::New,
+                index: 1,
+                rbac_group: Some("same-group".into()),
+                comparison_hash: "same".into(),
+            },
+        ];
+        let resolved = resolve_events(evs);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].status, Status::Fixed);
+        assert_eq!(resolved[1].status, Status::New);
+        assert!(resolved.iter().all(|event| !event.rbac_move));
     }
 
     // ---- cursor (oracle 18, 20)

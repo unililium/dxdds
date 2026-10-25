@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -113,7 +113,7 @@ impl Machine {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct VulnRow {
@@ -334,9 +334,8 @@ impl DefenderClient {
             }
             let v = self.get_json(&url).await?;
             let before = out.len();
-            if let Some(items) = v.get("value").and_then(Value::as_array) {
-                out.extend(parse_rows::<T>(items, before, row_word)?);
-            }
+            let (items, next) = http::paged_results(&v, "value", "@odata.nextLink", "defender")?;
+            out.extend(parse_rows::<T>(items, before, row_word)?);
             debug!(
                 system = "defender",
                 page,
@@ -344,7 +343,7 @@ impl DefenderClient {
                 total_rows = out.len(),
                 "fetched page"
             );
-            match v.get("@odata.nextLink").and_then(Value::as_str) {
+            match next {
                 Some(next) => {
                     url = http::validate_next_link(next, &self.api, &mut seen)?
                         .as_str()

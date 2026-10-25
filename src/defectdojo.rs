@@ -11,7 +11,6 @@ use tracing::warn;
 use url::Url;
 
 use crate::config::Config;
-use crate::domain::truncate_utf8;
 use crate::error::{Result, SyncError};
 use crate::http;
 
@@ -51,17 +50,27 @@ impl RemoteFinding {
             .get("id")
             .and_then(Value::as_i64)
             .ok_or_else(|| SyncError::Protocol("finding object missing id".into()))?;
-        let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let b = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| SyncError::Protocol(format!("finding object missing boolean {k}")))
+        };
         let key = v
             .get("unique_id_from_tool")
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| SyncError::Protocol("finding object missing natural key".into()))?;
+        let active = b("active")?;
+        let mitigated = b("is_mitigated")?;
+        let false_p = b("false_p")?;
+        let out_of_scope = b("out_of_scope")?;
+        let risk_accepted = b("risk_accepted")?;
         Ok(RemoteFinding {
             id,
-            active: v.get("active").and_then(Value::as_bool).unwrap_or(true),
-            mitigated: b("is_mitigated"),
-            exceptioned: b("false_p") || b("out_of_scope") || b("risk_accepted"),
-            key,
+            active,
+            mitigated,
+            exceptioned: false_p || out_of_scope || risk_accepted,
+            key: Some(key.to_string()),
         })
     }
 }
@@ -183,6 +192,17 @@ pub(crate) fn references_id(v: &Value, field: &str, id: i64) -> bool {
 
 fn endpoint_matches(v: &Value, host: &str, product_id: i64) -> bool {
     v.get("host").and_then(Value::as_str) == Some(host) && references_id(v, "product", product_id)
+}
+
+fn is_product_name_conflict(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("name").and_then(Value::as_array).cloned())
+        .is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|error| error.as_str() == Some("product with this name already exists."))
+        })
 }
 
 type Contract = (
@@ -528,10 +548,9 @@ impl DojoClient {
         let mut current = url.as_str().to_string();
         for _ in 0..self.max_pages {
             let v = self.get_json(&current, path).await?;
-            if let Some(results) = v.get("results").and_then(Value::as_array) {
-                out.extend(results.iter().cloned());
-            }
-            match v.get("next").and_then(Value::as_str) {
+            let (results, next) = http::paged_results(&v, "results", "next", path)?;
+            out.extend(results.iter().cloned());
+            match next {
                 Some(next) => {
                     current = http::validate_next_link(next, &self.base, &mut seen)?
                         .as_str()
@@ -634,8 +653,13 @@ impl DojoClient {
             return Err(SyncError::Transient(format!("POST {path}: HTTP {status}")));
         }
         if !(200..300).contains(&status) {
-            let snippet = truncate_utf8(&resp.text().await.unwrap_or_default(), 500).to_string();
-            let message = format!("POST {path} failed: HTTP {status}: {snippet}");
+            if status == reqwest::StatusCode::BAD_REQUEST.as_u16()
+                && path == "products/"
+                && is_product_name_conflict(&resp.text().await.unwrap_or_default())
+            {
+                return Err(SyncError::ProductNameConflict);
+            }
+            let message = format!("POST {path} failed: HTTP {status}");
             return Err(if status == reqwest::StatusCode::FORBIDDEN.as_u16() {
                 SyncError::Forbidden(message)
             } else {
@@ -665,20 +689,12 @@ impl DojoClient {
             if status == reqwest::StatusCode::BAD_REQUEST
                 && path.starts_with("products/")
                 && body.get("name").is_some()
-                && serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("name").and_then(Value::as_array).cloned())
-                    .is_some_and(|errors| {
-                        errors.iter().any(|error| {
-                            error.as_str() == Some("product with this name already exists.")
-                        })
-                    })
+                && is_product_name_conflict(&text)
             {
                 return Err(SyncError::ProductNameConflict);
             }
-            let snippet = truncate_utf8(&text, 500);
             return Err(SyncError::DefectDojo(format!(
-                "PATCH {path} failed: HTTP {}: {snippet}",
+                "PATCH {path} failed: HTTP {}",
                 status.as_u16()
             )));
         }
@@ -1014,6 +1030,54 @@ mod tests {
             "a",
             7
         ));
+    }
+
+    #[test]
+    fn finding_response_requires_lifecycle_exception_and_identity_fields() {
+        let valid = json!({
+            "id": 1,
+            "unique_id_from_tool": "key",
+            "active": true,
+            "is_mitigated": false,
+            "false_p": true,
+            "out_of_scope": false,
+            "risk_accepted": false
+        });
+        assert!(RemoteFinding::from_value(&valid).unwrap().exceptioned);
+        for field in [
+            "unique_id_from_tool",
+            "active",
+            "is_mitigated",
+            "false_p",
+            "out_of_scope",
+            "risk_accepted",
+        ] {
+            let mut malformed = valid.clone();
+            malformed.as_object_mut().unwrap().remove(field);
+            assert!(
+                RemoteFinding::from_value(&malformed).is_err(),
+                "missing {field} was accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_errors_do_not_include_response_contents() {
+        let secret = "C:\\\\private\\\\host-evidence";
+        let (base, _) = spawn_scripted_dojo(vec![(400, secret), (400, secret)]);
+        let client = DojoClient::new(test_http(), &test_config(&base));
+        let post_error = client
+            .create_finding(7, "key", &json!({"test": 7}))
+            .await
+            .unwrap_err()
+            .to_string();
+        let patch_error = client
+            .patch("findings/1/", &json!({"description": secret}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!post_error.contains("host-evidence"), "{post_error}");
+        assert!(!patch_error.contains("host-evidence"), "{patch_error}");
     }
 
     #[test]

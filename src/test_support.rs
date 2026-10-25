@@ -87,7 +87,12 @@ pub fn spawn_scripted_dojo(script: Vec<(u16, &str)>) -> (Url, Arc<Mutex<Vec<Stri
                 .unwrap()
                 .canonical_reason()
                 .unwrap_or("Test");
-            write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+            let location = if status == 302 {
+                format!("Location: {payload}\r\n")
+            } else {
+                String::new()
+            };
+            write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
         }
     });
     (Url::parse(&format!("http://{addr}")).unwrap(), log)

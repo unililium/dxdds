@@ -5,6 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde_json::json;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -251,6 +252,7 @@ enum EventOutcome {
 /// Build the shared HTTP client with the configured TLS roots (§3.1, §2.3).
 fn build_http_client(cfg: &Config) -> Result<Client> {
     let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(cfg.http_connect_timeout)
         .timeout(cfg.http_request_timeout)
         .user_agent(concat!("defender-dojo-sync/", env!("CARGO_PKG_VERSION")));
@@ -505,6 +507,7 @@ impl App {
             .map(|m| m.id.to_lowercase())
             .collect();
         let mut eligible: Vec<Machine> = Vec::new();
+        let mut eligible_ids = HashSet::new();
         for m in machines {
             if !self
                 .cfg
@@ -522,6 +525,9 @@ impl App {
             }
             if !m.eligible() {
                 debug!(phase = "assets", machine = %domain::source_hash12(&m.id), health = ?m.health_status, "machine skipped (not eligible)");
+                continue;
+            }
+            if !eligible_ids.insert(m.id.to_lowercase()) {
                 continue;
             }
             s.eligible += 1;
@@ -613,6 +619,16 @@ impl App {
     /// of adopting the unrelated product (oracle 33) or failing the unique
     /// constraint. Product identity stays the machine->id mapping (§7.1).
     async fn ensure_product(&self, m: &Machine, display: &str, desc: &str) -> Result<i64> {
+        for _ in 0..2 {
+            match self.ensure_product_once(m, display, desc).await {
+                Err(SyncError::ProductNameConflict) => continue,
+                result => return result,
+            }
+        }
+        Err(SyncError::ProductNameConflict)
+    }
+
+    async fn ensure_product_once(&self, m: &Machine, display: &str, desc: &str) -> Result<i64> {
         let pt = self.product_type_id;
         let marker = domain::ownership_marker(&m.id);
         let all = self
@@ -644,7 +660,7 @@ impl App {
             return Err(SyncError::Abort(format!(
                 "ambiguous product: {} products claim machine {}",
                 owned.len(),
-                m.id
+                domain::source_hash12(&m.id)
             )));
         }
         if let Some(v) = owned.first() {
@@ -1292,6 +1308,23 @@ struct SkipRow {
 }
 
 /// §5.2 (amended): a row failing any event check is skipped, never an abort.
+fn rbac_comparison_hash(row: &VulnRow) -> std::result::Result<String, serde_json::Error> {
+    let mut value = serde_json::to_value(row)?;
+    for field in [
+        "id",
+        "status",
+        "eventTimestamp",
+        "rbacGroupId",
+        "rbacGroupName",
+    ] {
+        value[field] = Value::Null;
+    }
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(value.to_string().as_bytes())
+    ))
+}
+
 fn validate_event(row: &VulnRow, index: usize) -> std::result::Result<Event, SkipRow> {
     let Some(occ) = row.occurrence() else {
         return Err(SkipRow {
@@ -1322,12 +1355,18 @@ fn validate_event(row: &VulnRow, index: usize) -> std::result::Result<Event, Ski
             device_hash: hash,
         });
     };
+    let comparison_hash = rbac_comparison_hash(row).map_err(|_| SkipRow {
+        reason: "unserializable event",
+        device_hash: hash,
+    })?;
     Ok(Event {
         key: occ.key(),
         ts,
         id: id.to_string(),
         status,
         index,
+        rbac_group: row.rbac_group(),
+        comparison_hash,
     })
 }
 
@@ -1619,6 +1658,15 @@ mod tests {
                 "sibling must be dropped before return"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        let (base, log) = spawn_scripted_dojo(vec![(302, "http://mock/redirected")]);
+        let client = build_http_client(&test_config(&base)).unwrap();
+        let response = client.get(base.as_str()).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2071,6 +2119,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn product_create_conflict_reconciles_before_disambiguating() {
+        let (base, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"results":[],"next":null}"#),
+            (200, r#"{"results":[],"next":null}"#),
+            (
+                400,
+                r#"{"name":["product with this name already exists."]}"#,
+            ),
+            (
+                200,
+                r#"{"results":[{"id":1,"prod_type":1,"name":"host","description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#,
+            ),
+        ]);
+        let app = test_app(&base);
+        let machine: Machine = serde_json::from_value(json!({"id":"m1"})).unwrap();
+        let id = app
+            .ensure_product(&machine, "host", "description")
+            .await
+            .unwrap();
+        assert_eq!(id, 1);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(!requests.iter().any(|request| request.contains("%23")));
+    }
+
+    #[tokio::test]
     async fn returning_machine_changes_description_not_product_lifecycle() {
         let (base, log) = spawn_scripted_dojo(vec![
             (
@@ -2229,7 +2303,12 @@ mod tests {
         let app = test_app(&base);
         let machine: Machine =
             serde_json::from_value(json!({"id":"m1","computerDnsName":"host"})).unwrap();
-        let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
+        let (summary, _) = app
+            .sync_inventory("snapshot", &[machine.clone(), machine])
+            .await
+            .unwrap();
+        assert_eq!(summary.seen, 2);
+        assert_eq!(summary.eligible, 1);
         assert_eq!(summary.synced, 1);
         let mapping = app.state.machine_get("m1").unwrap().unwrap();
         assert_eq!(mapping.endpoint_id, None);
@@ -2423,6 +2502,36 @@ mod tests {
             let err = validate_event(&r, 1).expect_err("must be rejected");
             assert_eq!(err.reason, reason, "wrong reason for {reason}");
         }
+    }
+
+    #[test]
+    fn rbac_comparison_ignores_only_event_and_group_fields() {
+        let fixed: VulnRow = serde_json::from_value(json!({
+            "deviceId":"m1", "id":"fixed", "status":"Fixed",
+            "eventTimestamp":"2026-07-10T03:30:05Z", "rbacGroupId":1,
+            "softwareName":"openssl"
+        }))
+        .unwrap();
+        let new: VulnRow = serde_json::from_value(json!({
+            "deviceId":"m1", "id":"new", "status":"New",
+            "eventTimestamp":"2026-07-10T03:30:05.000Z", "rbacGroupId":2,
+            "softwareName":"openssl"
+        }))
+        .unwrap();
+        let changed: VulnRow = serde_json::from_value(json!({
+            "deviceId":"m1", "id":"new", "status":"New",
+            "eventTimestamp":"2026-07-10T03:30:05Z", "rbacGroupId":2,
+            "softwareName":"curl"
+        }))
+        .unwrap();
+        assert_eq!(
+            rbac_comparison_hash(&fixed).unwrap(),
+            rbac_comparison_hash(&new).unwrap()
+        );
+        assert_ne!(
+            rbac_comparison_hash(&fixed).unwrap(),
+            rbac_comparison_hash(&changed).unwrap()
+        );
     }
 
     #[test]
