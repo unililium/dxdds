@@ -594,7 +594,7 @@ impl DojoClient {
             .await
     }
 
-    async fn post_with_reconciliation<F>(
+    pub(crate) async fn post_with_reconciliation<F>(
         &self,
         label: &str,
         path: &str,
@@ -646,7 +646,7 @@ impl DojoClient {
                     "POST {path}: transport error"
                 )))
             }
-            Err(e) => return Err(SyncError::Http(e)),
+            Err(e) => return Err(SyncError::from(e)),
         };
         let status = resp.status().as_u16();
         if http::retryable_status(status) {

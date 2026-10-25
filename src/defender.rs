@@ -5,18 +5,19 @@
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::Url;
 
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::config::Config;
-use crate::domain::{self, Occurrence};
+use crate::domain::{self, Vulnerability};
 use crate::error::{Result, SyncError};
 use crate::http;
 
@@ -113,7 +114,7 @@ impl Machine {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct VulnRow {
@@ -169,38 +170,99 @@ pub struct VulnRow {
     pub event_timestamp: Option<String>,
 }
 
-impl VulnRow {
-    /// Occurrence identity. `None` when deviceId is missing/empty (phase aborts).
-    pub fn occurrence(&self) -> Option<Occurrence> {
-        let machine_id = self
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        Some(Occurrence {
-            machine_id: machine_id.to_string(),
-            vendor: self.software_vendor.clone(),
-            name: self.software_name.clone(),
-            version: self.software_version.clone(),
-            cve: self.cve_id.clone(),
-        })
-    }
-    pub fn rbac_group(&self) -> Option<String> {
-        let id = self.rbac_group_id.as_ref().and_then(|v| {
-            v.as_str().map(str::to_string).or_else(|| {
-                if v.is_null() {
-                    None
-                } else {
-                    Some(v.to_string())
-                }
-            })
-        });
-        match (&self.rbac_group_name, id) {
-            (Some(n), Some(i)) => Some(format!("{n} ({i})")),
-            (Some(n), None) => Some(n.clone()),
-            (None, Some(i)) => Some(i),
-            (None, None) => None,
+impl From<VulnRow> for Vulnerability {
+    fn from(row: VulnRow) -> Self {
+        Self {
+            id: row.id,
+            device_id: row.device_id,
+            device_name: row.device_name,
+            os_platform: row.os_platform,
+            software_vendor: row.software_vendor,
+            software_name: row.software_name,
+            software_version: row.software_version,
+            cve_id: row.cve_id,
+            vulnerability_severity_level: row.vulnerability_severity_level,
+            recommended_security_update: row.recommended_security_update,
+            recommended_security_update_url: row.recommended_security_update_url,
+            disk_paths: row.disk_paths,
+            registry_paths: row.registry_paths,
+            last_seen_timestamp: row.last_seen_timestamp,
+            first_seen_timestamp: row.first_seen_timestamp,
+            exploitability_level: row.exploitability_level,
+            is_exploit_available: row.is_exploit_available,
+            cvss_score: row.cvss_score,
+            end_of_support_status: row.end_of_support_status,
+            end_of_support_date: row.end_of_support_date,
+            cve_mitigation_status: row.cve_mitigation_status,
+            rbac_group_id: row
+                .rbac_group_id
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                }),
+            rbac_group_name: row.rbac_group_name,
+            status: row.status,
+            event_timestamp: row.event_timestamp,
         }
+    }
+}
+
+pub(crate) trait Normalize: serde::de::DeserializeOwned {
+    type Output;
+    fn normalize(self) -> Self::Output;
+}
+
+impl Normalize for Machine {
+    type Output = Self;
+    fn normalize(self) -> Self {
+        self
+    }
+}
+
+impl Normalize for VulnRow {
+    type Output = Vulnerability;
+    fn normalize(self) -> Self::Output {
+        self.into()
+    }
+}
+
+pub struct Pages<T: Normalize> {
+    client: DefenderClient,
+    next_url: Option<String>,
+    seen: HashSet<String>,
+    page: u32,
+    row_word: &'static str,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Normalize> Pages<T> {
+    pub async fn next_page(&mut self) -> Result<Option<Vec<T::Output>>> {
+        let Some(url) = self.next_url.as_deref() else {
+            return Ok(None);
+        };
+        self.page += 1;
+        if self.page > self.client.max_pages {
+            return Err(SyncError::Abort(
+                "Defender pagination page cap reached; export incomplete".into(),
+            ));
+        }
+        let value = self.client.get_json(url).await?;
+        let (items, next) = http::paged_results(&value, "value", "@odata.nextLink", "defender")?;
+        let rows = parse_rows::<T>(items, self.page as usize, self.row_word)?;
+        debug!(
+            system = "defender",
+            page = self.page,
+            rows_this_page = rows.len(),
+            "fetched page"
+        );
+        self.next_url = next
+            .map(|next| http::validate_next_link(next, &self.client.api, &mut self.seen))
+            .transpose()?
+            .map(|url| url.as_str().to_string());
+        Ok(Some(rows))
     }
 }
 
@@ -244,6 +306,16 @@ impl DefenderClient {
         }
     }
 
+    #[cfg(test)]
+    pub fn test_with_token(http: Client, cfg: &Config) -> Self {
+        let mut client = Self::new(http, cfg);
+        client.cache = Arc::new(Mutex::new(Some(CachedToken {
+            value: SecretString::new("test-token".into()),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        })));
+        client
+    }
+
     fn api_str(&self) -> String {
         self.api.as_str().trim_end_matches('/').to_string()
     }
@@ -272,7 +344,7 @@ impl DefenderClient {
                 resp.status().as_u16()
             )));
         }
-        let v: Value = resp.json().await.map_err(SyncError::Http)?;
+        let v: Value = resp.json().await.map_err(SyncError::from)?;
         let token = v
             .get("access_token")
             .and_then(Value::as_str)
@@ -315,42 +387,16 @@ impl DefenderClient {
         }
     }
 
-    async fn fetch_pages<T: serde::de::DeserializeOwned>(
-        &self,
-        first_url: String,
-        row_word: &'static str,
-    ) -> Result<Vec<T>> {
+    fn pages<T: Normalize>(&self, first_url: String, row_word: &'static str) -> Pages<T> {
         let mut seen = HashSet::new();
         seen.insert(first_url.clone());
-        let mut url = first_url;
-        let mut out = Vec::new();
-        let mut page = 0u32;
-        loop {
-            page += 1;
-            if page > self.max_pages {
-                return Err(SyncError::Abort(
-                    "Defender pagination page cap reached; export incomplete".into(),
-                ));
-            }
-            let v = self.get_json(&url).await?;
-            let before = out.len();
-            let (items, next) = http::paged_results(&v, "value", "@odata.nextLink", "defender")?;
-            out.extend(parse_rows::<T>(items, before, row_word)?);
-            debug!(
-                system = "defender",
-                page,
-                rows_this_page = out.len() - before,
-                total_rows = out.len(),
-                "fetched page"
-            );
-            match next {
-                Some(next) => {
-                    url = http::validate_next_link(next, &self.api, &mut seen)?
-                        .as_str()
-                        .to_string();
-                }
-                None => return Ok(out),
-            }
+        Pages {
+            client: self.clone(),
+            next_url: Some(first_url),
+            seen,
+            page: 0,
+            row_word,
+            marker: PhantomData,
         }
     }
 
@@ -361,19 +407,23 @@ impl DefenderClient {
     }
 
     pub async fn fetch_machines(&self) -> Result<Vec<Machine>> {
-        self.fetch_pages(
+        let mut pages = self.pages::<Machine>(
             format!(
                 "{}/api/machines?$top={}&$filter=isExcluded%20eq%20false",
                 self.api_str(),
                 self.machine_page_size
             ),
             "machine",
-        )
-        .await
+        );
+        let mut machines = Vec::new();
+        while let Some(page) = pages.next_page().await? {
+            machines.extend(page);
+        }
+        Ok(machines)
     }
 
-    pub async fn fetch_baseline(&self) -> Result<Vec<VulnRow>> {
-        self.fetch_pages(
+    pub fn baseline_pages(&self) -> Pages<VulnRow> {
+        self.pages(
             format!(
                 "{}/api/machines/SoftwareVulnerabilitiesByMachine?pageSize={}",
                 self.api_str(),
@@ -381,50 +431,38 @@ impl DefenderClient {
             ),
             "vulnerability",
         )
-        .await
     }
 
-    pub async fn fetch_delta(&self, since: DateTime<Utc>) -> Result<Vec<VulnRow>> {
-        let rows = self
-            .fetch_pages(
-                format!(
-                    "{}/api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={}&pageSize={}",
-                    self.api_str(),
-                    domain::rfc3339_utc(since),
-                    self.vuln_page_size
-                ),
-                "vulnerability",
-            )
-            .await?;
-
-        info!(
-            total_rows = rows.len(),
-            "Vulnerability delta rows collected"
-        );
-
-        Ok(rows)
+    pub fn delta_pages(&self, since: DateTime<Utc>) -> Pages<VulnRow> {
+        self.pages(
+            format!(
+                "{}/api/machines/SoftwareVulnerabilityChangesByMachine?sinceTime={}&pageSize={}",
+                self.api_str(),
+                domain::rfc3339_utc(since),
+                self.vuln_page_size
+            ),
+            "vulnerability",
+        )
     }
 }
 
-/// Parse one page's items into `T`, reporting the global row index (start +
-/// page offset) in error messages. Parsing per page drops the intermediate
+/// Parse and normalize a page, reporting its page and row index on failure.
+/// Parsing per page drops the intermediate
 /// `Value`s page by page instead of holding every page's raw JSON at once.
 /// The serde detail is deliberately omitted: it can echo row values (e.g. a
 /// wrong-typed `diskPaths`) into logs, violating §10.3.
-fn parse_rows<T: serde::de::DeserializeOwned>(
-    rows: &[Value],
-    start: usize,
-    row_word: &str,
-) -> Result<Vec<T>> {
+fn parse_rows<T: Normalize>(rows: &[Value], page: usize, row_word: &str) -> Result<Vec<T::Output>> {
     rows.iter()
         .enumerate()
         .map(|(i, v)| {
-            serde_json::from_value::<T>(v.clone()).map_err(|_| {
-                SyncError::Defender(format!(
-                    "{row_word} row {}: schema mismatch (details omitted for log hygiene)",
-                    start + i
-                ))
-            })
+            serde_json::from_value::<T>(v.clone())
+                .map(T::normalize)
+                .map_err(|_| {
+                    SyncError::Defender(format!(
+                        "{row_word} page {page} row {}: schema mismatch (details omitted for log hygiene)",
+                        i + 1
+                    ))
+                })
         })
         .collect()
 }
@@ -542,6 +580,9 @@ mod tests {
     fn parse_rows_reports_global_row_index() {
         let rows: Vec<Value> = serde_json::from_str(r#"[{"id":"a"},{"id":123}]"#).unwrap();
         let err = parse_rows::<Machine>(&rows, 5, "machine").unwrap_err();
-        assert!(err.to_string().contains("machine row 6"), "got: {err}");
+        assert!(
+            err.to_string().contains("machine page 5 row 2"),
+            "got: {err}"
+        );
     }
 }

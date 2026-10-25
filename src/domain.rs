@@ -1,7 +1,8 @@
 //! Pure domain logic: identity, lifecycle state machine, cursor math,
 //! timestamps, sanitisation. No I/O — everything here is unit-tested.
 
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -127,6 +128,14 @@ pub fn display_name(original: Option<&str>, machine_id: &str) -> String {
     }
 }
 
+pub fn disambiguated_product_name(display: &str, machine_id: &str) -> String {
+    let suffix = format!(" #{}", source_hash12(machine_id));
+    format!(
+        "{}{suffix}",
+        truncate_utf8(display, ENDPOINT_HOST_MAX - suffix.len())
+    )
+}
+
 // --------------------------------------------------------- identity
 
 #[derive(Debug, Clone)]
@@ -165,6 +174,124 @@ impl Occurrence {
             "defender-xdr:{IDENTITY_VERSION}:sha256:{}",
             hex(&Sha256::digest(&buf))
         )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Vulnerability {
+    pub id: Option<String>,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub os_platform: Option<String>,
+    pub software_vendor: Option<String>,
+    pub software_name: Option<String>,
+    pub software_version: Option<String>,
+    pub cve_id: Option<String>,
+    pub vulnerability_severity_level: Option<String>,
+    pub recommended_security_update: Option<String>,
+    pub recommended_security_update_url: Option<String>,
+    pub disk_paths: Option<Vec<String>>,
+    pub registry_paths: Option<Vec<String>>,
+    pub last_seen_timestamp: Option<String>,
+    pub first_seen_timestamp: Option<String>,
+    pub exploitability_level: Option<String>,
+    pub is_exploit_available: Option<bool>,
+    pub cvss_score: Option<f64>,
+    pub end_of_support_status: Option<String>,
+    pub end_of_support_date: Option<String>,
+    pub cve_mitigation_status: Option<String>,
+    pub rbac_group_id: Option<String>,
+    pub rbac_group_name: Option<String>,
+    pub status: Option<String>,
+    pub event_timestamp: Option<String>,
+}
+
+impl Vulnerability {
+    pub fn occurrence(&self) -> Option<Occurrence> {
+        let machine_id = self
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(Occurrence {
+            machine_id: machine_id.to_string(),
+            vendor: self.software_vendor.clone(),
+            name: self.software_name.clone(),
+            version: self.software_version.clone(),
+            cve: self.cve_id.clone(),
+        })
+    }
+
+    pub fn rbac_group(&self) -> Option<String> {
+        let id = self.rbac_group_id.clone();
+        match (&self.rbac_group_name, id) {
+            (Some(name), Some(id)) => Some(format!("{name} ({id})")),
+            (Some(name), None) => Some(name.clone()),
+            (None, Some(id)) => Some(id),
+            (None, None) => None,
+        }
+    }
+
+    pub fn event(&self, index: usize) -> std::result::Result<Event, InvalidEvent> {
+        let Some(occurrence) = self.occurrence() else {
+            return Err(InvalidEvent {
+                reason: "missing deviceId",
+                device_hash: None,
+            });
+        };
+        let device_hash = Some(source_hash12(&occurrence.machine_id));
+        let invalid = |reason| InvalidEvent {
+            reason,
+            device_hash: device_hash.clone(),
+        };
+        let id = self
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid("missing event id"))?;
+        let ts = self
+            .event_timestamp
+            .as_deref()
+            .and_then(parse_source_ts)
+            .ok_or_else(|| invalid("missing/invalid eventTimestamp"))?;
+        if !(0..=9999).contains(&ts.year()) {
+            return Err(invalid("unsupported eventTimestamp year"));
+        }
+        let status = self
+            .status
+            .as_deref()
+            .and_then(Status::parse)
+            .ok_or_else(|| invalid("missing/unknown status"))?;
+        let comparison_hash = self
+            .rbac_comparison_hash()
+            .map_err(|_| invalid("unserializable event"))?;
+        Ok(Event {
+            key: occurrence.key(),
+            ts,
+            id: id.to_string(),
+            status,
+            index,
+            rbac_group: self.rbac_group(),
+            comparison_hash,
+        })
+    }
+
+    pub fn rbac_comparison_hash(&self) -> std::result::Result<String, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        for field in [
+            "id",
+            "status",
+            "event_timestamp",
+            "rbac_group_id",
+            "rbac_group_name",
+        ] {
+            value[field] = serde_json::Value::Null;
+        }
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(value.to_string().as_bytes())
+        ))
     }
 }
 
@@ -256,6 +383,13 @@ pub struct Event {
     pub index: usize,
     pub rbac_group: Option<String>,
     pub comparison_hash: String,
+}
+
+/// Invalid source events carry only safe diagnostics, never raw source evidence.
+#[derive(Debug)]
+pub struct InvalidEvent {
+    pub reason: &'static str,
+    pub device_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -827,6 +961,13 @@ mod tests {
         assert_eq!(display_name(None, "m1"), display_name(Some("  "), "m1"));
         assert!(display_name(None, "m1").starts_with("device-"));
         assert_eq!(display_name(Some("host.example"), "m1"), "host.example");
+    }
+
+    #[test]
+    fn disambiguated_product_name_stays_within_limit() {
+        let name = disambiguated_product_name(&"h".repeat(ENDPOINT_HOST_MAX), "m1");
+        assert_eq!(name.len(), ENDPOINT_HOST_MAX);
+        assert!(name.ends_with(&source_hash12("m1")));
     }
 
     #[test]

@@ -117,7 +117,7 @@ where
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-                return Err(SyncError::Http(e));
+                return Err(SyncError::from(e));
             }
         }
     }
@@ -146,8 +146,15 @@ pub fn validate_next_link(next: &str, allowed: &Url, seen: &mut HashSet<String>)
     Ok(u)
 }
 
+/// Bound the raw response before parsing or retaining one export page in memory.
+const MAX_JSON_BYTES: usize = 128 * 1024 * 1024;
+
 /// §3.3: an HTML/non-JSON response where JSON was expected is a protocol error.
 pub async fn json_body(resp: Response, label: &str) -> Result<Value> {
+    json_body_limited(resp, label, MAX_JSON_BYTES).await
+}
+
+async fn json_body_limited(mut resp: Response, label: &str, max_bytes: usize) -> Result<Value> {
     let ct = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -159,14 +166,97 @@ pub async fn json_body(resp: Response, label: &str) -> Result<Value> {
             "{label}: expected JSON response but got content-type '{ct}' (HTML/proxy error? check base URL and trailing slashes)"
         )));
     }
-    let text = resp.text().await.map_err(SyncError::Http)?;
-    serde_json::from_str(&text)
-        .map_err(|e| SyncError::Protocol(format!("{label}: invalid JSON response: {e}")))
+    if resp
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(SyncError::Protocol(format!(
+            "{label}: JSON response exceeds byte limit; reduce page size"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(SyncError::from)? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(SyncError::Protocol(format!(
+                "{label}: JSON response exceeds byte limit; reduce page size"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| SyncError::Protocol(format!("{label}: invalid JSON response: {error}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transport_errors_remove_urls() {
+        let client = reqwest::Client::new();
+        let error = send_with_retry("test", 1, || {
+            client.get("http://127.0.0.1:9/?name=host-evidence")
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("host-evidence"), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn json_response_size_is_bounded() {
+        use crate::test_support::{spawn_scripted_dojo, test_http};
+
+        let (base, _) = spawn_scripted_dojo(vec![(200, "{\"value\":[]}")]);
+        let response = test_http().get(base.as_str()).send().await.unwrap();
+        assert!(matches!(
+            json_body_limited(response, "test", 4).await,
+            Err(SyncError::Protocol(_))
+        ));
+        let (base, _) = spawn_scripted_dojo(vec![(200, "{\"value\":[]}")]);
+        let response = test_http().get(base.as_str()).send().await.unwrap();
+        assert_eq!(
+            json_body_limited(response, "test", 12).await.unwrap(),
+            serde_json::json!({"value": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_json_response_size_is_bounded_without_content_length() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nC\r\n{\"value\":[]}\r\n0\r\n\r\n").unwrap();
+        });
+        let response = crate::test_support::test_http()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+        assert!(matches!(
+            json_body_limited(response, "test", 4).await,
+            Err(SyncError::Protocol(_))
+        ));
+        server.join().unwrap();
+    }
 
     #[test]
     fn retryable_statuses() {

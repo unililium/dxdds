@@ -27,11 +27,17 @@ pub enum SyncError {
     #[error("corrupt state data: {0}")]
     Data(String),
     #[error("HTTP transport error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("state database error: {0}")]
     State(#[from] rusqlite::Error),
     #[error("state file error: {0}")]
     StateFile(String),
+}
+
+impl From<reqwest::Error> for SyncError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, SyncError>;

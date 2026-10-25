@@ -5,7 +5,6 @@ use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde_json::json;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -13,13 +12,11 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::defectdojo::{self, value_id, DojoClient, FindingPayload, RemoteFinding};
-use crate::defender::{DefenderClient, Machine, VulnRow};
-use crate::domain::{
-    self, Action, Event, EventTuple, FindingState, Occurrence, ResolvedEvent, Status,
-};
+use crate::defender::{DefenderClient, Machine};
+use crate::domain::{self, Action, EventTuple, FindingState, Occurrence, Status, Vulnerability};
 use crate::error::{safe_code, Result, SyncError};
 use crate::sla::{self, SlaConfig};
-use crate::state::{FindingMapping, MachineMapping, State, Watermark};
+use crate::state::{FindingMapping, MachineMapping, StagedEvent, State, Watermark};
 
 #[derive(Clone)]
 pub struct App {
@@ -87,6 +84,7 @@ impl DeltaSummary {
         self.deduplicated += o.deduplicated;
         self.rbac_moves += o.rbac_moves;
         self.skipped += o.skipped;
+        self.invalid += o.invalid;
     }
 }
 
@@ -265,8 +263,7 @@ fn build_http_client(cfg: &Config) -> Result<Client> {
             b = b.add_root_certificate(c);
         }
     }
-    // reqwest strips Authorization/Cookie headers across-origin on redirects by default.
-    b.build().map_err(SyncError::Http)
+    b.build().map_err(SyncError::from)
 }
 
 /// Reference entities (product type / test type / environment) are matched
@@ -310,6 +307,7 @@ impl App {
     /// entity resolution/creation. Failure is a startup failure (exit 2).
     pub async fn start(cfg: Config, state: State) -> Result<App> {
         let sla_config = SlaConfig::load(&cfg.sla_config_path)?;
+        state.delta_stage_reset()?;
         let http = build_http_client(&cfg)?;
         let defender = DefenderClient::new(http.clone(), &cfg);
         defender.check_access().await?;
@@ -356,27 +354,23 @@ impl App {
         self.state.run_insert(&run_id, mode, now)?;
         info!(run_id = %run_id, %mode, "run started");
         let result = self.phases(&run_id, now).await;
-        match &result {
-            Ok(()) => {
-                let _ = self.state.run_finish(&run_id, "success", None, None, None);
-            }
-            Err(e) => {
-                let _ = self
-                    .state
-                    .run_finish(&run_id, "failed", None, None, Some(safe_code(e)));
-            }
+        let outcome = if result.is_ok() { "success" } else { "failed" };
+        let error_code = result.as_ref().err().map(safe_code);
+        // The delta cursor is already committed; run history remains best-effort.
+        if let Err(history_error) = self.state.run_finish(&run_id, outcome, error_code) {
+            warn!(run_id = %run_id, error_code = safe_code(&history_error), "could not finish run history");
         }
         result
     }
 
-    async fn phases(&self, _run_id: &str, now: DateTime<Utc>) -> Result<()> {
+    async fn phases(&self, run_id: &str, now: DateTime<Utc>) -> Result<()> {
         let cursor = self.state.get_cursor()?;
         let bootstrap = cursor.is_none() && self.cfg.run_baseline;
         let bootstrap_started_at = if bootstrap { Some(Utc::now()) } else { None };
 
         let assets_t0 = std::time::Instant::now();
         let skipped;
-        let inventory = match self.assets_phase(_run_id).await {
+        let inventory = match self.assets_phase(run_id).await {
             Ok((s, inventory)) => {
                 info!(
                     "run summary: phase=assets seen={} excluded={} eligible={} synced={} renamed={} deactivated={} reactivated={} skipped={} failed=0 snapshot_complete=true duration_ms={}",
@@ -431,27 +425,32 @@ impl App {
             // §1.4: bootstrap cursor = bootstrap_started_at - overlap, persisted before delta.
             let initial = ts - Duration::seconds(self.cfg.cursor_overlap_seconds);
             self.state.persist_initial_cursor(initial, Utc::now())?;
-            self.delta_guarded(now, initial, &inventory, &mappings)
+            self.delta_guarded(run_id, now, initial, &inventory, &mappings)
                 .await
         } else if let Some(c) = cursor {
-            self.delta_guarded(now, c, &inventory, &mappings).await
+            self.delta_guarded(run_id, now, c, &inventory, &mappings)
+                .await
         } else {
             // No cursor, baseline disabled: delta starts at now - lookback (§1.4).
             let initial = now - Duration::hours(self.cfg.max_lookback_hours as i64);
-            self.delta_guarded(now, initial, &inventory, &mappings)
+            self.delta_guarded(run_id, now, initial, &inventory, &mappings)
                 .await
         }
     }
 
     async fn delta_guarded(
         &self,
+        run_id: &str,
         now: DateTime<Utc>,
         before: DateTime<Utc>,
         inventory: &HashSet<String>,
         mappings: &HashMap<String, MachineMapping>,
     ) -> Result<()> {
         let delta_t0 = std::time::Instant::now();
-        match self.delta_phase(now, before, inventory, mappings).await {
+        match self
+            .delta_phase(run_id, now, before, inventory, mappings)
+            .await
+        {
             Ok((s, after)) => {
                 let after_str = after
                     .map(domain::rfc3339_utc)
@@ -633,24 +632,17 @@ impl App {
         let marker = domain::ownership_marker(&m.id);
         let all = self
             .dojo
-            .list_all(
-                "products/",
-                &[("name", display.to_string()), ("prod_type", pt.to_string())],
-            )
+            .list_all("products/", &[("name", display.to_string())])
             .await?;
-        // Client-side partition (the server-side name/prod_type filters are not
-        // guaranteed across releases): only same-name products in our prod_type.
+        // Names are globally unique; inspect collisions across every Product Type.
         let mut owned: Vec<&Value> = Vec::new();
         let mut name_taken_by_other = false;
         for v in &all {
-            if v.get("prod_type").and_then(Value::as_i64) != Some(pt) {
-                continue;
-            }
             if v.get("name").and_then(Value::as_str) != Some(display) {
                 continue;
             }
             let d = v.get("description").and_then(Value::as_str).unwrap_or("");
-            if d.contains(&marker) {
+            if defectdojo::references_id(v, "prod_type", pt) && d.contains(&marker) {
                 owned.push(v);
             } else {
                 name_taken_by_other = true;
@@ -669,8 +661,7 @@ impl App {
         // No owned product. If the bare name is held by a non-owned product, the
         // global unique constraint would reject a second create, so disambiguate.
         let product_name = if name_taken_by_other {
-            let hash = domain::source_hash12(&m.id);
-            format!("{display} #{hash}")
+            domain::disambiguated_product_name(display, &m.id)
         } else {
             display.to_string()
         };
@@ -687,14 +678,22 @@ impl App {
             ("name", product_name.clone()),
             ("prod_type", pt.to_string()),
         ];
-        self.dojo
-            .lookup_or_create("product", "products/", &params, &body, move |v: &Value| {
-                v.get("description")
-                    .and_then(Value::as_str)
-                    .map(|d| d.contains(&marker))
-                    .unwrap_or(false)
-            })
-            .await
+        let owned = move |v: &Value| {
+            v.get("description")
+                .and_then(Value::as_str)
+                .map(|d| d.contains(&marker))
+                .unwrap_or(false)
+        };
+        if name_taken_by_other {
+            // This is a different natural key: recover an earlier suffixed Product too.
+            self.dojo
+                .lookup_or_create("product", "products/", &params, &body, owned)
+                .await
+        } else {
+            self.dojo
+                .post_with_reconciliation("product", "products/", &params, &body, &owned)
+                .await
+        }
     }
 
     async fn sync_machine(&self, m: &Machine, snapshot: &str) -> Result<(bool, bool)> {
@@ -733,12 +732,21 @@ impl App {
                     patch.insert("name".into(), json!(display));
                 }
                 if !patch.is_empty() {
-                    self.dojo
-                        .patch(
-                            &format!("products/{}/", mm.product_id),
-                            &Value::Object(patch),
-                        )
-                        .await?;
+                    let path = format!("products/{}/", mm.product_id);
+                    if renamed {
+                        match self.dojo.patch(&path, &Value::Object(patch.clone())).await {
+                            Err(SyncError::ProductNameConflict) => {
+                                patch.insert(
+                                    "name".into(),
+                                    json!(domain::disambiguated_product_name(&display, &m.id)),
+                                );
+                                self.dojo.patch(&path, &Value::Object(patch)).await?;
+                            }
+                            result => result?,
+                        }
+                    } else {
+                        self.dojo.patch(&path, &Value::Object(patch)).await?;
+                    }
                 }
                 // §7.6: only the managed description and local state change.
                 // Never send Product active/lifecycle or retire an unhealthy host.
@@ -857,7 +865,21 @@ impl App {
         inventory: &HashSet<String>,
         mappings: &HashMap<String, MachineMapping>,
     ) -> Result<BaselineSummary> {
-        let rows = self.defender.fetch_baseline().await?;
+        let mut pages = self.defender.baseline_pages();
+        let mut summary = BaselineSummary::default();
+        while let Some(rows) = pages.next_page().await? {
+            summary.merge(self.baseline_page(rows, now, inventory, mappings).await?);
+        }
+        Ok(summary)
+    }
+
+    async fn baseline_page(
+        &self,
+        rows: Vec<Vulnerability>,
+        now: DateTime<Utc>,
+        inventory: &HashSet<String>,
+        mappings: &HashMap<String, MachineMapping>,
+    ) -> Result<BaselineSummary> {
         let groups = group_baseline_rows(&rows)?;
         let rows = std::sync::Arc::new(rows);
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
@@ -874,7 +896,7 @@ impl App {
                 let mut pending = PendingFindings::default();
                 for &i in &indices {
                     let row = &rows[i];
-                    let occ = row.occurrence().expect("grouped row validated");
+                    let mut occ = row.occurrence().expect("grouped row validated");
                     let machine = match &machine {
                         MachineResolution::Mapped(mm) => mm,
                         MachineResolution::Skip(reason) => {
@@ -883,6 +905,7 @@ impl App {
                             continue;
                         }
                     };
+                    occ.machine_id = machine.machine_id.clone();
                     let outcome = app
                         .apply_occurrence(
                             row,
@@ -930,6 +953,25 @@ impl App {
 
     async fn delta_phase(
         &self,
+        run_id: &str,
+        now: DateTime<Utc>,
+        before: DateTime<Utc>,
+        inventory: &HashSet<String>,
+        mappings: &HashMap<String, MachineMapping>,
+    ) -> Result<(DeltaSummary, Option<DateTime<Utc>>)> {
+        self.state.delta_stage_reset()?;
+        let result = self
+            .delta_staged(run_id, now, before, inventory, mappings)
+            .await;
+        if result.is_err() {
+            self.state.delta_stage_reset()?;
+        }
+        result
+    }
+
+    async fn delta_staged(
+        &self,
+        run_id: &str,
         now: DateTime<Utc>,
         before: DateTime<Utc>,
         inventory: &HashSet<String>,
@@ -943,105 +985,121 @@ impl App {
                 "delta cursor older than configured lookback; clamped"
             );
         }
-        let rows = self.defender.fetch_delta(since).await?;
-
-        let (events, invalid_rows) = collect_events(&rows);
-        let resolved = domain::resolve_events(events);
-
-        let mut s = DeltaSummary {
-            invalid: invalid_rows,
-            ..Default::default()
-        };
-        let groups = partition_resolved_events(resolved, &rows);
-        let rows = std::sync::Arc::new(rows);
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
-        let mut tasks = JoinSet::new();
-        for (machine_key, events) in groups {
-            let app = self.clone();
-            let rows = rows.clone();
-            let machine = self.resolve_machine(&machine_key, inventory, mappings);
-            let sem = sem.clone();
-            tasks.spawn(async move {
-                let _permit = sem.acquire().await.expect("semaphore closed");
-                let mut local = DeltaSummary::default();
-                let mut watermarks: Vec<Watermark> = Vec::new();
-                let mut max_ts: Option<DateTime<Utc>> = None;
-                // §3.4 batching: one Findings fetch per machine (test), matched in memory.
-                let mut cache = None;
-                let mut pending = PendingFindings::default();
-                for rev in &events {
-                    let row = &rows[rev.event_index];
-                    let occ = row.occurrence().expect("event validated");
-                    let machine = match &machine {
-                        MachineResolution::Mapped(mm) => mm,
-                        MachineResolution::Skip(reason) => {
-                            local.skipped += 1;
-                            debug!(phase = "delta", device = %domain::source_hash12(&occ.machine_id), reason, "event skipped");
-                            continue;
-                        }
-                    };
-                    let outcome = app
-                        .apply_occurrence(
-                            row,
-                            &occ,
-                            rev.status,
-                            Some(&rev.tuple),
-                            machine,
-                            &mut cache,
-                            &mut pending,
-                            now,
-                        )
-                        .await?;
-                    max_ts = Some(max_ts.map_or(rev.tuple.0, |m| m.max(rev.tuple.0)));
-                    if pending.is_full() {
-                        pending.flush(&app.state)?;
-                    }
-                    if outcome != EventOutcome::Dedup {
-                        watermarks.push(Watermark {
-                            occ: occ.clone(),
-                            tuple: rev.tuple.clone(),
-                        });
-                    }
-                    match outcome {
-                        EventOutcome::Dedup => local.deduplicated += 1,
-                        EventOutcome::Created => local.created += 1,
-                        EventOutcome::Refreshed => local.refreshed += 1,
-                        EventOutcome::Reopened => local.reopened += 1,
-                        EventOutcome::Mitigated => local.mitigated += 1,
-                        EventOutcome::FixedAbsent => local.fixed_absent += 1,
-                    }
-                    if rev.rbac_move {
-                        local.rbac_moves += 1;
-                    }
-                    local.processed += 1;
-                    debug!(
-                        phase = "delta",
-                        machine = %domain::source_hash12(&machine.machine_id),
-                        occurrence = %occ.key(),
-                        status = rev.status.as_str(),
-                        event_id_hash = %domain::source_hash12(&rev.tuple.1),
-                        outcome = ?outcome,
-                        rbac_move = rev.rbac_move,
-                        "delta event applied"
-                    );
-                }
-                pending.flush(&app.state)?;
-                Ok((local, watermarks, max_ts))
-            });
+        let mut pages = self.defender.delta_pages(since);
+        let mut summary = DeltaSummary::default();
+        while let Some(rows) = pages.next_page().await? {
+            let (events, invalid) = collect_events(rows);
+            summary.invalid += invalid;
+            self.state.delta_stage_page(run_id, &events)?;
+            tokio::task::yield_now().await;
         }
-        let mut all_watermarks: Vec<Watermark> = Vec::new();
-        let mut max_ts: Option<DateTime<Utc>> = None;
-        for (local, watermarks, ts) in collect_tasks(tasks, "delta").await? {
-            s.merge(local);
-            all_watermarks.extend(watermarks);
-            max_ts = max_ts.max(ts);
+        // No remote writes until the complete export has passed pagination validation.
+        let machines = self.state.delta_machines(run_id)?;
+        let mut max_ts = None;
+        for group in machines.chunks(CONCURRENCY) {
+            let mut tasks = JoinSet::new();
+            for machine_key in group {
+                let app = self.clone();
+                let machine = self.resolve_machine(machine_key, inventory, mappings);
+                let machine_key = machine_key.clone();
+                let run_id = run_id.to_string();
+                tasks.spawn(
+                    async move { app.delta_machine(&run_id, &machine_key, machine, now).await },
+                );
+            }
+            for (local, ts) in collect_tasks(tasks, "delta").await? {
+                summary.merge(local);
+                max_ts = max_ts.max(ts);
+            }
         }
-        all_watermarks.sort_by(|a, b| a.tuple.cmp(&b.tuple));
-
         let after =
-            max_ts.map(|mx| domain::next_cursor(before, mx, self.cfg.cursor_overlap_seconds));
-        self.state.commit_delta(after, now, &all_watermarks)?;
-        Ok((s, after))
+            max_ts.map(|ts| domain::next_cursor(before, ts, self.cfg.cursor_overlap_seconds));
+        self.state.commit_staged_delta(run_id, after, now)?;
+        Ok((summary, after))
+    }
+
+    async fn delta_machine(
+        &self,
+        run_id: &str,
+        machine_key: &str,
+        machine: MachineResolution,
+        now: DateTime<Utc>,
+    ) -> Result<(DeltaSummary, Option<DateTime<Utc>>)> {
+        let mut summary = DeltaSummary::default();
+        let mut after = None;
+        let mut cache = None;
+        let mut pending = PendingFindings::default();
+        loop {
+            let batch = self.state.delta_event_batch(run_id, machine_key, after)?;
+            let Some(last) = batch.last() else { break };
+            // Valid, deliberately skipped events still contribute to cursor progress.
+            after = Some(last.event.ts);
+            let events = batch
+                .iter()
+                .enumerate()
+                .map(|(index, staged)| {
+                    let mut event = staged.event.clone();
+                    event.index = index;
+                    event
+                })
+                .collect();
+            let resolved = domain::resolve_events(events);
+            let mut watermarks = Vec::new();
+            for event in resolved {
+                let row = &batch[event.event_index].row;
+                let mut occurrence = row.occurrence().expect("staged event validated");
+                let mapping = match &machine {
+                    MachineResolution::Mapped(mapping) => mapping,
+                    MachineResolution::Skip(reason) => {
+                        summary.skipped += 1;
+                        debug!(phase = "delta", device = %domain::source_hash12(&occurrence.machine_id), reason, "event skipped");
+                        continue;
+                    }
+                };
+                occurrence.machine_id = mapping.machine_id.clone();
+                let outcome = self
+                    .apply_occurrence(
+                        row,
+                        &occurrence,
+                        event.status,
+                        Some(&event.tuple),
+                        mapping,
+                        &mut cache,
+                        &mut pending,
+                        now,
+                    )
+                    .await?;
+                if pending.is_full() {
+                    pending.flush(&self.state)?;
+                }
+                if outcome != EventOutcome::Dedup {
+                    watermarks.push(Watermark {
+                        occ: occurrence.clone(),
+                        tuple: event.tuple.clone(),
+                    });
+                }
+                match outcome {
+                    EventOutcome::Dedup => summary.deduplicated += 1,
+                    EventOutcome::Created => summary.created += 1,
+                    EventOutcome::Refreshed => summary.refreshed += 1,
+                    EventOutcome::Reopened => summary.reopened += 1,
+                    EventOutcome::Mitigated => summary.mitigated += 1,
+                    EventOutcome::FixedAbsent => summary.fixed_absent += 1,
+                }
+                summary.rbac_moves += u64::from(event.rbac_move);
+                summary.processed += 1;
+                debug!(
+                    phase = "delta", machine = %domain::source_hash12(&mapping.machine_id),
+                    occurrence = %occurrence.key(), status = event.status.as_str(),
+                    event_id_hash = %domain::source_hash12(&event.tuple.1), outcome = ?outcome,
+                    rbac_move = event.rbac_move, "delta event applied"
+                );
+            }
+            pending.flush(&self.state)?;
+            self.state.delta_record_watermarks(run_id, &watermarks)?;
+            tokio::task::yield_now().await;
+        }
+        Ok((summary, after))
     }
 
     /// Shared occurrence pipeline (baseline + delta). Staleness applies only
@@ -1050,7 +1108,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     async fn apply_occurrence(
         &self,
-        row: &VulnRow,
+        row: &Vulnerability,
         occ: &Occurrence,
         status: Status,
         tuple: Option<&EventTuple>,
@@ -1197,7 +1255,7 @@ impl App {
 
     fn build_payload(
         &self,
-        row: &VulnRow,
+        row: &Vulnerability,
         occ: &Occurrence,
         machine: &MachineMapping,
         now: DateTime<Utc>,
@@ -1300,93 +1358,18 @@ impl FindingCache {
     }
 }
 
-/// Reason + hashed device for a malformed delta row. Carries only safe values.
-#[derive(Debug)]
-struct SkipRow {
-    reason: &'static str,
-    device_hash: Option<String>,
-}
-
-/// §5.2 (amended): a row failing any event check is skipped, never an abort.
-fn rbac_comparison_hash(row: &VulnRow) -> std::result::Result<String, serde_json::Error> {
-    let mut value = serde_json::to_value(row)?;
-    for field in [
-        "id",
-        "status",
-        "eventTimestamp",
-        "rbacGroupId",
-        "rbacGroupName",
-    ] {
-        value[field] = Value::Null;
-    }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(value.to_string().as_bytes())
-    ))
-}
-
-fn validate_event(row: &VulnRow, index: usize) -> std::result::Result<Event, SkipRow> {
-    let Some(occ) = row.occurrence() else {
-        return Err(SkipRow {
-            reason: "missing deviceId",
-            device_hash: None,
-        });
-    };
-    let hash = Some(domain::source_hash12(&occ.machine_id));
-    let Some(id) = row.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(SkipRow {
-            reason: "missing event id",
-            device_hash: hash,
-        });
-    };
-    let Some(ts) = row
-        .event_timestamp
-        .as_deref()
-        .and_then(domain::parse_source_ts)
-    else {
-        return Err(SkipRow {
-            reason: "missing/invalid eventTimestamp",
-            device_hash: hash,
-        });
-    };
-    let Some(status) = row.status.as_deref().and_then(domain::Status::parse) else {
-        return Err(SkipRow {
-            reason: "missing/unknown status",
-            device_hash: hash,
-        });
-    };
-    let comparison_hash = rbac_comparison_hash(row).map_err(|_| SkipRow {
-        reason: "unserializable event",
-        device_hash: hash,
-    })?;
-    Ok(Event {
-        key: occ.key(),
-        ts,
-        id: id.to_string(),
-        status,
-        index,
-        rbac_group: row.rbac_group(),
-        comparison_hash,
-    })
-}
-
-/// Partition delta rows into valid events and a count of malformed ones.
-/// Each skipped row is logged at debug with a hashed device id (§10.3);
-/// the aggregate is reported via the run summary (`invalid=` counter).
-fn collect_events(rows: &[VulnRow]) -> (Vec<Event>, u64) {
+/// Move validated source rows into staging; malformed rows carry safe diagnostics only.
+fn collect_events(rows: Vec<Vulnerability>) -> (Vec<StagedEvent>, u64) {
     let mut events = Vec::with_capacity(rows.len());
     let mut invalid = 0u64;
-    for (i, row) in rows.iter().enumerate() {
-        match validate_event(row, i) {
-            Ok(e) => events.push(e),
-            Err(sk) => {
+    for (index, row) in rows.into_iter().enumerate() {
+        match row.event(index) {
+            Ok(event) => events.push(StagedEvent { event, row }),
+            Err(error) => {
                 invalid += 1;
                 debug!(
-                    phase = "delta",
-                    row = i,
-                    reason = sk.reason,
-                    device = ?sk.device_hash,
-                    "delta row skipped: malformed event"
+                    phase = "delta", row = index, reason = error.reason,
+                    device = ?error.device_hash, "delta row skipped: malformed event"
                 );
             }
         }
@@ -1394,28 +1377,9 @@ fn collect_events(rows: &[VulnRow]) -> (Vec<Event>, u64) {
     (events, invalid)
 }
 
-/// Group resolved events by (lowercased) machine id, preserving per-machine
-/// tuple order; groups sorted by machine id for deterministic task order.
-fn partition_resolved_events(
-    resolved: Vec<ResolvedEvent>,
-    rows: &[VulnRow],
-) -> Vec<(String, Vec<ResolvedEvent>)> {
-    let mut by_machine: BTreeMap<String, Vec<ResolvedEvent>> = BTreeMap::new();
-    for rev in resolved {
-        let occ = rows[rev.event_index]
-            .occurrence()
-            .expect("event validated before grouping");
-        by_machine
-            .entry(occ.machine_id.to_lowercase())
-            .or_default()
-            .push(rev);
-    }
-    by_machine.into_iter().collect()
-}
-
 /// Group baseline rows by (lowercased) machine id; preserves the per-row abort
 /// on a missing deviceId (baseline treats it as a phase abort, unlike delta).
-fn group_baseline_rows(rows: &[VulnRow]) -> Result<Vec<(String, Vec<usize>)>> {
+fn group_baseline_rows(rows: &[Vulnerability]) -> Result<Vec<(String, Vec<usize>)>> {
     let mut by_machine: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         let occ = row
@@ -1463,7 +1427,7 @@ fn cve_link_text(cve: Option<&str>) -> String {
 }
 
 fn build_description(
-    row: &VulnRow,
+    row: &Vulnerability,
     occ: &Occurrence,
     device: &str,
     first_seen: Option<DateTime<Utc>>,
@@ -1563,7 +1527,7 @@ fn build_description(
 }
 
 /// §4.2 "File path": disk + registry evidence joined; omitted when both absent.
-fn file_path_value(row: &VulnRow) -> Option<String> {
+fn file_path_value(row: &Vulnerability) -> Option<String> {
     let values = row
         .disk_paths
         .iter()
@@ -1600,7 +1564,7 @@ fn file_path_value(row: &VulnRow) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{spawn_scripted_dojo, test_config, test_http};
+    use crate::test_support::{spawn_scripted_dojo, test_config, test_http, vulnerability};
 
     fn mm(id: &str) -> MachineMapping {
         MachineMapping {
@@ -1660,6 +1624,243 @@ mod tests {
         }
     }
 
+    fn set_test_defender(app: &mut App, base: &url::Url) {
+        let mut config = app.cfg.clone();
+        config.defender_api_url = base.clone();
+        app.defender = DefenderClient::test_with_token(test_http(), &config);
+    }
+
+    #[tokio::test]
+    async fn skipped_valid_delta_events_advance_cursor_but_malformed_events_do_not() {
+        let page = json!({"value": [
+            {"deviceId":"unmapped", "id":"1", "status":"New", "eventTimestamp":"2026-01-01T02:00:00Z"},
+            {"deviceId":"unmapped", "id":"2", "status":"Bogus", "eventTimestamp":"2026-01-01T03:00:00Z"}
+        ]}).to_string();
+        let (defender, _) = spawn_scripted_dojo(vec![(200, &page)]);
+        let (dojo, log) = spawn_scripted_dojo(vec![]);
+        let mut app = test_app(&dojo);
+        set_test_defender(&mut app, &defender);
+        let now = domain::parse_source_ts("2026-01-01T04:00:00Z").unwrap();
+        let before = now - Duration::hours(4);
+        let (summary, after) = app
+            .delta_phase("run", now, before, &HashSet::new(), &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.invalid, 1);
+        assert_eq!(
+            after,
+            Some(before + Duration::hours(2) - Duration::seconds(1))
+        );
+        assert_eq!(app.state.get_cursor().unwrap(), after);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "skipped devices must not cause Dojo writes"
+        );
+        assert!(
+            app.state.delta_machines("run").unwrap().is_empty(),
+            "staging must be cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn paginated_delta_orders_events_and_resolves_cross_page_rbac_pairs() {
+        let fixed = json!({"deviceId":"M1", "softwareName":"openssl", "id":"4", "status":"Fixed",
+            "eventTimestamp":"2026-01-01T00:00:10.456Z"});
+        let rbac_fixed = json!({"deviceId":"M1", "softwareName":"openssl", "id":"5", "status":"Fixed",
+            "eventTimestamp":"2026-01-01T00:00:20.789Z", "rbacGroupId":1});
+        let new = json!({"deviceId":"M1", "softwareName":"openssl", "id":"1", "status":"New",
+            "eventTimestamp":"2026-01-01T00:00:05.123Z"});
+        let rbac_new = json!({"deviceId":"M1", "softwareName":"openssl", "id":"6", "status":"New",
+            "eventTimestamp":"2026-01-01T00:00:20.789Z", "rbacGroupId":2});
+        let first = json!({"value":[fixed, rbac_fixed], "@odata.nextLink":"http://mock/next?$skiptoken=opaque"}).to_string();
+        let second = json!({"value":[new, rbac_new]}).to_string();
+        let (defender, requests) = spawn_scripted_dojo(vec![(200, &first), (200, &second)]);
+        let (dojo, log) = spawn_scripted_dojo(vec![
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":77}"#),
+            (200, "{}"),
+            (200, "{}"),
+        ]);
+        let mut app = test_app(&dojo);
+        set_test_defender(&mut app, &defender);
+        let mapping = mm("m1");
+        app.state.machine_upsert(&mapping).unwrap();
+        let mappings = HashMap::from([("m1".into(), mapping)]);
+        let before = domain::parse_source_ts("2026-01-01T00:00:00Z").unwrap();
+        let (summary, after) = app
+            .delta_phase("run", before, before, &HashSet::new(), &mappings)
+            .await
+            .unwrap();
+        assert_eq!(summary.processed, 3);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.mitigated, 1);
+        assert_eq!(summary.reopened, 1);
+        assert_eq!(summary.rbac_moves, 1);
+        assert_eq!(after, Some(before + Duration::seconds(19)));
+        let occurrence = vulnerability(json!({"deviceId":"m1", "softwareName":"openssl"}))
+            .occurrence()
+            .unwrap();
+        let stored = app.state.finding_get(&occurrence.key()).unwrap().unwrap();
+        assert_eq!(stored.finding_id, Some(77));
+        assert_eq!(
+            stored.last_event.unwrap().0,
+            before + Duration::seconds(20) + Duration::milliseconds(789)
+        );
+        {
+            let writes = log.lock().unwrap();
+            let mitigated: Value =
+                serde_json::from_str(writes[2].split_once('\n').unwrap().1).unwrap();
+            let reopened: Value =
+                serde_json::from_str(writes[3].split_once('\n').unwrap().1).unwrap();
+            assert_eq!(mitigated["is_mitigated"], true);
+            assert_eq!(reopened["is_mitigated"], false);
+        }
+        assert!(requests.lock().unwrap()[1].starts_with("GET /next?$skiptoken=opaque "));
+        // Replaying the same export must compare full-precision stored watermarks.
+        let (replay, _) = spawn_scripted_dojo(vec![(200, &first), (200, &second)]);
+        set_test_defender(&mut app, &replay);
+        let (replayed, _) = app
+            .delta_phase("replay", before, after.unwrap(), &HashSet::new(), &mappings)
+            .await
+            .unwrap();
+        assert_eq!(replayed.deduplicated, 3);
+        assert_eq!(
+            log.lock().unwrap().len(),
+            4,
+            "replay must issue no additional Finding requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn baseline_processes_pages_idempotently() {
+        let source = json!({"deviceId":"m1", "softwareName":"openssl", "cvssScore":"8.1"});
+        let first = json!({"value":[source], "@odata.nextLink":"http://mock/next"}).to_string();
+        let second = json!({"value":[source]}).to_string();
+        let occurrence = vulnerability(source).occurrence().unwrap();
+        let existing = json!({"results":[{
+            "id":77,"test":1,"unique_id_from_tool":occurrence.key(),
+            "active":true,"is_mitigated":false,"false_p":false,
+            "out_of_scope":false,"risk_accepted":false
+        }],"next":null})
+        .to_string();
+        let (defender, requests) = spawn_scripted_dojo(vec![(200, &first), (200, &second)]);
+        let (dojo, writes) = spawn_scripted_dojo(vec![
+            (200, r#"{"results":[],"next":null}"#),
+            (201, r#"{"id":77}"#),
+            (200, &existing),
+            (200, "{}"),
+        ]);
+        let mut app = test_app(&dojo);
+        set_test_defender(&mut app, &defender);
+        let mapping = mm("m1");
+        app.state.machine_upsert(&mapping).unwrap();
+        let summary = app
+            .baseline_phase(
+                Utc::now(),
+                &HashSet::new(),
+                &HashMap::from([("m1".into(), mapping)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.processed, 2);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.refreshed, 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            writes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.state
+                .finding_get(&occurrence.key())
+                .unwrap()
+                .unwrap()
+                .finding_id,
+            Some(77)
+        );
+        assert!(
+            app.state.get_cursor().unwrap().is_none(),
+            "baseline alone must not invent a cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_delta_page_does_not_apply_partial_export_or_advance_cursor() {
+        let first = json!({"value":[{"deviceId":"m1", "id":"1", "status":"New", "eventTimestamp":"2026-01-01T02:00:00Z"}],
+            "@odata.nextLink":"http://mock/next"}).to_string();
+        let (defender, _) = spawn_scripted_dojo(vec![(200, &first), (200, "{}")]);
+        let (dojo, log) = spawn_scripted_dojo(vec![]);
+        let mut app = test_app(&dojo);
+        set_test_defender(&mut app, &defender);
+        let mapping = mm("m1");
+        app.state.machine_upsert(&mapping).unwrap();
+        let before = domain::parse_source_ts("2026-01-01T00:00:00Z").unwrap();
+        app.state.persist_initial_cursor(before, before).unwrap();
+        let mappings = HashMap::from([("m1".into(), mapping)]);
+        assert!(app
+            .delta_phase("run", before, before, &HashSet::new(), &mappings)
+            .await
+            .is_err());
+        assert_eq!(app.state.get_cursor().unwrap(), Some(before));
+        assert!(log.lock().unwrap().is_empty());
+        assert!(app.state.delta_machines("run").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_finding_write_keeps_delta_cursor_and_watermarks_unchanged() {
+        let row = json!({"deviceId":"m1", "softwareName":"openssl", "id":"1", "status":"New",
+            "eventTimestamp":"2026-01-01T02:00:00Z"});
+        let page = json!({"value":[row]}).to_string();
+        let (defender, _) = spawn_scripted_dojo(vec![(200, &page)]);
+        let (dojo, _) =
+            spawn_scripted_dojo(vec![(200, r#"{"results":[],"next":null}"#), (400, "{}")]);
+        let mut app = test_app(&dojo);
+        set_test_defender(&mut app, &defender);
+        let mapping = mm("m1");
+        app.state.machine_upsert(&mapping).unwrap();
+        let before = domain::parse_source_ts("2026-01-01T00:00:00Z").unwrap();
+        app.state.persist_initial_cursor(before, before).unwrap();
+        let mappings = HashMap::from([("m1".into(), mapping)]);
+        assert!(app
+            .delta_phase("run", before, before, &HashSet::new(), &mappings)
+            .await
+            .is_err());
+        assert_eq!(app.state.get_cursor().unwrap(), Some(before));
+        let occurrence = vulnerability(row).occurrence().unwrap();
+        assert!(app.state.finding_get(&occurrence.key()).unwrap().is_none());
+        assert!(app.state.delta_machines("run").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn product_name_collision_in_another_type_recovers_suffixed_product() {
+        let display = "h".repeat(255);
+        let name = domain::disambiguated_product_name(&display, "m1");
+        let collision = json!({"results":[{"id":9,"prod_type":99,"name":display,"description":"unrelated"}],"next":null}).to_string();
+        let owned = json!({"results":[{"id":1,"prod_type":1,"name":name,"description":domain::ownership_marker("m1")}],"next":null}).to_string();
+        let (base, log) = spawn_scripted_dojo(vec![(200, &collision), (200, &owned)]);
+        let app = test_app(&base);
+        let machine: Machine = serde_json::from_value(json!({"id":"m1"})).unwrap();
+        assert_eq!(
+            app.ensure_product(&machine, &display, "description")
+                .await
+                .unwrap(),
+            1
+        );
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        assert!(
+            !requests[0].contains("prod_type="),
+            "global name lookup must include other types"
+        );
+    }
+
     #[tokio::test]
     async fn http_client_does_not_follow_redirects() {
         let (base, log) = spawn_scripted_dojo(vec![(302, "http://mock/redirected")]);
@@ -1685,7 +1886,6 @@ mod tests {
                 r#"{"results":[{"id":10,"name":"Critical Asset"}],"next":null}"#,
             ),
             (201, r#"{"id":20}"#),
-            (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":1}"#),
             (200, r#"{"description":"old"}"#),
@@ -1716,7 +1916,7 @@ mod tests {
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         assert_eq!(config.ensure(&app.dojo).await.unwrap(), app.sla_mappings);
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 15);
+        assert_eq!(requests.len(), 14);
         assert!(requests[..4]
             .iter()
             .all(|r| r.contains("/sla_configurations/")));
@@ -1725,7 +1925,7 @@ mod tests {
         assert_eq!(created["name"], "Non-Critical Asset");
         assert_eq!(created["critical"], 7);
         assert_eq!(created["restart_sla_on_reactivation"], true);
-        let patch: Value = serde_json::from_str(requests[8].split_once('\n').unwrap().1).unwrap();
+        let patch: Value = serde_json::from_str(requests[7].split_once('\n').unwrap().1).unwrap();
         assert_eq!(patch["sla_configuration"], 20);
         assert!(requests
             .iter()
@@ -1801,10 +2001,9 @@ mod tests {
     #[tokio::test]
     async fn recovered_product_manual_tag_overrides_device_value_before_provisioning() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"results":[],"next":null}"#),
             (
                 200,
-                r#"{"results":[{"id":1,"description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#,
+                r#"{"results":[{"id":1,"prod_type":1,"name":"host","description":"MachineId: [m1](https://security.microsoft.com/machines/v2/m1/overview)"}],"next":null}"#,
             ),
             (
                 200,
@@ -1822,16 +2021,16 @@ mod tests {
             tags: vec![("manual".into(), 10)],
         };
         let machine: Machine = serde_json::from_value(
-            json!({"id":"m1","deviceValue":"High","machineTags":["source"]}),
+            json!({"id":"m1","computerDnsName":"host","deviceValue":"High","machineTags":["source"]}),
         )
         .unwrap();
         app.sync_inventory("snapshot", &[machine]).await.unwrap();
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 8);
-        let patch: Value = serde_json::from_str(requests[3].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(requests.len(), 7);
+        let patch: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
         assert_eq!(patch["sla_configuration"], 10);
         assert_eq!(patch["tags"], json!(["manual", "source"]));
-        assert!(requests[4].starts_with("GET /api/v2/engagements/?"));
+        assert!(requests[3].starts_with("GET /api/v2/engagements/?"));
         assert_eq!(app.state.machine_get("m1").unwrap().unwrap().product_id, 1);
     }
 
@@ -1963,10 +2162,9 @@ mod tests {
             (Some("Unexpected"), false, false),
         ] {
             for available in [None, Some(false), Some(true)] {
-                let row: VulnRow = serde_json::from_value(json!({
+                let row = vulnerability(json!({
                     "deviceId":"m1", "exploitabilityLevel":level, "isExploitAvailable":available,
-                }))
-                .unwrap();
+                }));
                 let p = app.build_payload(
                     &row,
                     &row.occurrence().unwrap(),
@@ -1995,7 +2193,7 @@ mod tests {
         let app = test_app(&base);
         let mut machine = mm("m1");
         machine.endpoint_id = Some(99); // mapping from an older deployment
-        let row: VulnRow = serde_json::from_value(json!({"deviceId":"m1"})).unwrap();
+        let row = vulnerability(json!({"deviceId":"m1"}));
         let p = app.build_payload(&row, &row.occurrence().unwrap(), &machine, Utc::now(), None);
         for body in [
             defectdojo::create_body(&p),
@@ -2065,13 +2263,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn product_name_collision_skips_device_and_continues_inventory() {
+    async fn product_name_collision_uses_hash_and_continues_inventory() {
         let (base, log) = spawn_scripted_dojo(vec![
             (200, r#"{"description":"old"}"#),
             (
                 400,
                 r#"{"name":["product with this name already exists."]}"#,
             ),
+            (200, "{}"),
             (200, r#"{"description":"other product"}"#),
             (200, "{}"),
             (200, r#"{"description":"old"}"#),
@@ -2091,8 +2290,8 @@ mod tests {
         let machine: Machine =
             serde_json::from_value(json!({"id":"m1","computerDnsName":"duplicate"})).unwrap();
         let (summary, _) = app.sync_inventory("snapshot", &[machine]).await.unwrap();
-        assert_eq!(summary.synced, 0);
-        assert_eq!(summary.skipped, HashSet::from(["m1".into()]));
+        assert_eq!(summary.synced, 1);
+        assert!(summary.skipped.is_empty());
         assert_eq!(summary.deactivated, 1);
         assert!(app
             .state
@@ -2102,8 +2301,8 @@ mod tests {
             .deactivated_at
             .is_some());
         let saved = app.state.machine_get("m1").unwrap().unwrap();
-        assert_eq!(saved.original_hostname, mapping.original_hostname);
-        assert_eq!(saved.snapshot, mapping.snapshot);
+        assert_eq!(saved.original_hostname.as_deref(), Some("duplicate"));
+        assert_eq!(saved.snapshot.as_deref(), Some("snapshot"));
         assert!(saved.deactivated_at.is_none());
         // The skipped Product remains retryable on the next run.
         let machine: Machine =
@@ -2113,15 +2312,16 @@ mod tests {
             (true, false)
         );
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 6);
-        assert!(requests[2].starts_with("GET /api/v2/products/2/ "));
-        assert!(requests[3].starts_with("PATCH /api/v2/products/2/ "));
+        assert_eq!(requests.len(), 7);
+        let retry: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
+        assert!(retry["name"].as_str().unwrap().starts_with("duplicate #"));
+        assert!(requests[3].starts_with("GET /api/v2/products/2/ "));
+        assert!(requests[4].starts_with("PATCH /api/v2/products/2/ "));
     }
 
     #[tokio::test]
     async fn product_create_conflict_reconciles_before_disambiguating() {
         let (base, log) = spawn_scripted_dojo(vec![
-            (200, r#"{"results":[],"next":null}"#),
             (200, r#"{"results":[],"next":null}"#),
             (
                 400,
@@ -2140,7 +2340,7 @@ mod tests {
             .unwrap();
         assert_eq!(id, 1);
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 3);
         assert!(!requests.iter().any(|request| request.contains("%23")));
     }
 
@@ -2288,7 +2488,6 @@ mod tests {
     async fn new_machine_has_managed_status_and_no_endpoint_requests() {
         let (base, log) = spawn_scripted_dojo(vec![
             (200, r#"{"results":[],"next":null}"#),
-            (200, r#"{"results":[],"next":null}"#),
             (201, r#"{"id":1}"#),
             (
                 200,
@@ -2314,8 +2513,8 @@ mod tests {
         assert_eq!(mapping.endpoint_id, None);
         assert_eq!(mapping.test_id, 3);
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 9);
-        let body: Value = serde_json::from_str(requests[2].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(requests.len(), 8);
+        let body: Value = serde_json::from_str(requests[1].split_once('\n').unwrap().1).unwrap();
         assert!(body["description"]
             .as_str()
             .unwrap()
@@ -2343,7 +2542,7 @@ mod tests {
 
     #[test]
     fn description_includes_raw_evidence_and_links_cve() {
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "machine-1",
             "softwareVendor": "LiteLLM",
             "softwareName": "litellm",
@@ -2354,8 +2553,7 @@ mod tests {
             "endOfSupportStatus": "EOL",
             "endOfSupportDate": "2027-06-30T00:00:00Z",
             "cveMitigationStatus": "Mitigated"
-        }))
-        .unwrap();
+        }));
         let occurrence = row.occurrence().unwrap();
         let description = build_description(&row, &occurrence, "host-1", None, None);
 
@@ -2375,24 +2573,19 @@ mod tests {
 
     #[test]
     fn file_path_value_joins_disk_and_registry_evidence() {
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "machine-1",
             "diskPaths": ["C:\\a", "D:\\b"],
             "registryPaths": ["HKLM\\S\\v"]
-        }))
-        .unwrap();
+        }));
         assert_eq!(file_path_value(&row).unwrap(), "C:\\a, D:\\b, HKLM\\S\\v");
-        let none: VulnRow =
-            serde_json::from_value(serde_json::json!({"deviceId": "machine-1"})).unwrap();
+        let none = vulnerability(json!({"deviceId": "machine-1"}));
         assert!(file_path_value(&none).is_none());
     }
 
     #[test]
     fn description_omits_absent_evidence_and_links() {
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
-            "deviceId": "machine-1"
-        }))
-        .unwrap();
+        let row = vulnerability(json!({"deviceId": "machine-1"}));
         let occurrence = row.occurrence().unwrap();
         let description = build_description(&row, &occurrence, "host-1", None, None);
 
@@ -2451,14 +2644,13 @@ mod tests {
     fn validate_event_rejects_each_malformed_case() {
         let row =
             |device: Option<&str>, id: Option<&str>, ts: Option<&str>, status: Option<&str>| {
-                serde_json::from_value::<VulnRow>(serde_json::json!({
+                vulnerability(json!({
                     "deviceId": device,
                     "id": id,
                     "eventTimestamp": ts,
                     "status": status,
                     "softwareName": "openssl",
                 }))
-                .unwrap()
             };
         let valid = row(
             Some("m-1"),
@@ -2466,11 +2658,11 @@ mod tests {
             Some("2026-07-10T03:30:05Z"),
             Some("New"),
         );
-        let e = validate_event(&valid, 0).expect("valid row parses");
+        let e = valid.event(0).expect("valid row parses");
         assert_eq!(e.key, valid.occurrence().unwrap().key());
         assert_eq!(e.index, 0);
 
-        let cases: Vec<(&str, VulnRow)> = vec![
+        let cases: Vec<(&str, Vulnerability)> = vec![
             (
                 "missing deviceId",
                 row(
@@ -2499,48 +2691,44 @@ mod tests {
             ),
         ];
         for (reason, r) in cases {
-            let err = validate_event(&r, 1).expect_err("must be rejected");
+            let err = r.event(1).expect_err("must be rejected");
             assert_eq!(err.reason, reason, "wrong reason for {reason}");
         }
     }
 
     #[test]
     fn rbac_comparison_ignores_only_event_and_group_fields() {
-        let fixed: VulnRow = serde_json::from_value(json!({
+        let fixed = vulnerability(json!({
             "deviceId":"m1", "id":"fixed", "status":"Fixed",
             "eventTimestamp":"2026-07-10T03:30:05Z", "rbacGroupId":1,
             "softwareName":"openssl"
-        }))
-        .unwrap();
-        let new: VulnRow = serde_json::from_value(json!({
+        }));
+        let new = vulnerability(json!({
             "deviceId":"m1", "id":"new", "status":"New",
             "eventTimestamp":"2026-07-10T03:30:05.000Z", "rbacGroupId":2,
             "softwareName":"openssl"
-        }))
-        .unwrap();
-        let changed: VulnRow = serde_json::from_value(json!({
+        }));
+        let changed = vulnerability(json!({
             "deviceId":"m1", "id":"new", "status":"New",
             "eventTimestamp":"2026-07-10T03:30:05Z", "rbacGroupId":2,
             "softwareName":"curl"
-        }))
-        .unwrap();
+        }));
         assert_eq!(
-            rbac_comparison_hash(&fixed).unwrap(),
-            rbac_comparison_hash(&new).unwrap()
+            fixed.rbac_comparison_hash().unwrap(),
+            new.rbac_comparison_hash().unwrap()
         );
         assert_ne!(
-            rbac_comparison_hash(&fixed).unwrap(),
-            rbac_comparison_hash(&changed).unwrap()
+            fixed.rbac_comparison_hash().unwrap(),
+            changed.rbac_comparison_hash().unwrap()
         );
     }
 
     #[test]
     fn collect_events_skips_and_counts_malformed() {
         let mk = |device: &str, id: &str, ts: &str, status: &str| {
-            serde_json::from_value::<VulnRow>(serde_json::json!({
+            vulnerability(json!({
                 "deviceId": device, "id": id, "eventTimestamp": ts, "status": status,
             }))
-            .unwrap()
         };
         let rows = vec![
             mk("m-1", "ev-1", "2026-07-10T03:30:05Z", "New"),
@@ -2548,9 +2736,9 @@ mod tests {
             mk("m-2", "ev-3", "garbage", "Fixed"),              // bad ts
             mk("", "ev-4", "2026-07-10T03:30:07Z", "New"),      // empty deviceId
         ];
-        let (events, invalid) = collect_events(&rows);
+        let (events, invalid) = collect_events(rows);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].id, "ev-1");
+        assert_eq!(events[0].event.id, "ev-1");
         assert_eq!(invalid, 3);
     }
 
@@ -2684,38 +2872,14 @@ mod tests {
     }
 
     #[test]
-    fn partition_groups_events_by_machine_preserving_order() {
-        use chrono::TimeZone;
-        let row = |mid: &str| {
-            serde_json::from_value::<VulnRow>(serde_json::json!({ "deviceId": mid })).unwrap()
-        };
+    fn baseline_groups_preserve_machine_order() {
+        let row = |mid: &str| vulnerability(json!({"deviceId": mid}));
         let rows = vec![row("B"), row("a"), row("b")];
         assert_eq!(
             group_baseline_rows(&rows).unwrap(),
             [("a".into(), vec![1]), ("b".into(), vec![0, 2])]
         );
         assert!(group_baseline_rows(&[row("")]).is_err());
-        assert!(partition_resolved_events(vec![], &[]).is_empty());
-        let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 5).unwrap();
-        let ev = |i: usize, id: &str| ResolvedEvent {
-            event_index: i,
-            status: Status::New,
-            rbac_move: false,
-            tuple: (ts, id.into(), "New".into()),
-        };
-        let groups = partition_resolved_events(vec![ev(0, "1"), ev(1, "2"), ev(2, "3")], &rows);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].0, "a"); // sorted by machine id
-        assert_eq!(groups[0].1.len(), 1);
-        assert_eq!(groups[1].0, "b");
-        assert_eq!(
-            groups[1]
-                .1
-                .iter()
-                .map(|r| r.event_index)
-                .collect::<Vec<_>>(),
-            vec![0, 2], // per-machine order preserved
-        );
     }
 
     // ---- unified pipeline (apply_occurrence) ---------------------------------
@@ -2750,11 +2914,10 @@ mod tests {
         let (base, log) = spawn_scripted_dojo(script);
         let app = test_app(&base);
         app.state.machine_upsert(&mm("m1")).unwrap();
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "m1", "softwareName": "openssl", "status": "New",
             "eventTimestamp": "2026-07-10T03:30:05Z", "id": "ev1"
-        }))
-        .unwrap();
+        }));
         let occ = row.occurrence().unwrap();
         let key = occ.key();
         let now = Utc::now();
@@ -2815,10 +2978,7 @@ mod tests {
         let script = vec![(200, "{}"), (200, "{}"), (200, "{}")];
         let (base, _) = spawn_scripted_dojo(script);
         let app = test_app(&base);
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
-            "deviceId": "m1", "softwareName": "openssl"
-        }))
-        .unwrap();
+        let row = vulnerability(json!({"deviceId": "m1", "softwareName": "openssl"}));
         let occ = row.occurrence().unwrap();
         let key = occ.key();
         let finding = RemoteFinding {
@@ -2866,11 +3026,10 @@ mod tests {
         let (base, log) = spawn_scripted_dojo(vec![]);
         let app = test_app(&base);
         app.state.machine_upsert(&mm("m1")).unwrap();
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "m1", "softwareName": "openssl", "status": "New",
             "eventTimestamp": "2026-07-10T03:30:05Z", "id": "ev1"
-        }))
-        .unwrap();
+        }));
         let occ = row.occurrence().unwrap();
         let ts = Utc.with_ymd_and_hms(2026, 7, 10, 3, 30, 6).unwrap();
         // Stored watermark is newer than the event tuple -> stale.
@@ -3007,11 +3166,10 @@ mod tests {
         // 900-char paths: four joined fit under the limit (4*900 + 3*2 = 3606),
         // five do not (4508) — the list must stop at the last whole path.
         let path = format!("C:\\{}", "x".repeat(897));
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "machine-1",
             "diskPaths": [path.clone(), path.clone(), path.clone(), path.clone(), path.clone(), path.clone()],
-        }))
-        .unwrap();
+        }));
         let fp = file_path_value(&row).unwrap();
         assert!(fp.len() <= FILE_PATH_MAX);
         assert_eq!(fp.matches(&path).count(), 4);
@@ -3020,11 +3178,10 @@ mod tests {
     #[test]
     fn file_path_value_truncates_single_oversized_path() {
         let big = format!("C:\\{}", "y".repeat(5000));
-        let row: VulnRow = serde_json::from_value(serde_json::json!({
+        let row = vulnerability(json!({
             "deviceId": "machine-1",
             "diskPaths": [big, "D:\\ok"],
-        }))
-        .unwrap();
+        }));
         let fp = file_path_value(&row).unwrap();
         assert_eq!(fp.len(), FILE_PATH_MAX);
         assert!(

@@ -20,6 +20,12 @@ pub fn test_config(base: &Url) -> Config {
     .unwrap()
 }
 
+pub fn vulnerability(value: serde_json::Value) -> crate::domain::Vulnerability {
+    serde_json::from_value::<crate::defender::VulnRow>(value)
+        .unwrap()
+        .into()
+}
+
 pub fn test_http() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(3))

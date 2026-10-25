@@ -3,13 +3,12 @@
 
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{Result, SyncError};
 
 pub struct ProcessLock {
     _file: File,
-    _path: PathBuf,
 }
 
 pub fn acquire(db_path: &Path) -> Result<ProcessLock> {
@@ -33,8 +32,27 @@ pub fn acquire(db_path: &Path) -> Result<ProcessLock> {
             lock_path.display()
         ))
     })?;
-    Ok(ProcessLock {
-        _file: file,
-        _path: lock_path,
-    })
+    Ok(ProcessLock { _file: file })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_is_held_until_the_guard_is_dropped() {
+        let directory =
+            std::env::temp_dir().join(format!("dxdds-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("state.sqlite");
+        let guard = acquire(&path).unwrap();
+        assert!(
+            acquire(&path).is_err(),
+            "second instance must not acquire the lock"
+        );
+        drop(guard);
+        let guard = acquire(&path).expect("dropping the guard must release the lock");
+        drop(guard);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

@@ -221,7 +221,7 @@ systemd journal. Verbosity is `LOG_LEVEL` (`error`/`warn`/`info`/`debug`/
   - `phase=assets machine=<hash12> … "machine synced"` per machine,
   - `phase=baseline occurrence=<occurrence-key> action=… processed=N "baseline row applied"` per vulnerability row,
   - `phase=delta occurrence=<occurrence-key> status=… event_id_hash=<hash12> outcome=… "delta event applied"` per delta event,
-  - `system=defender page=N rows_this_page=… total_rows=… "fetched page"` per Defender OData page.
+  - `system=defender page=N rows_this_page=… "fetched page"` per Defender OData page.
 
   The occurrence `key` is already a SHA-256 hash (`defender-xdr:v1:sha256:…`),
   the machine id and source event id are logged only as `hash12`. No raw
@@ -232,7 +232,31 @@ systemd journal. Verbosity is `LOG_LEVEL` (`error`/`warn`/`info`/`debug`/
 A SQLite database (`STATE_DB_PATH`, default `./defender_dojo_sync.sqlite`)
 holds the delta cursor, machine→Product mappings, occurrence→Finding mappings,
 and event watermarks. An exclusive file lock (`*.lock`) enforces single
-instance. Versioned transactional migrations run on startup.
+instance. Versioned transactional migrations run on startup. A database with a
+schema version newer than this binary supports is rejected before migrations
+or journal-mode changes; use a compatible newer binary rather than downgrading
+against that database. Run history records the persisted cursor at run start
+and finish, including failed runs and incomplete bootstrap attempts.
+
+Vulnerability exports are no longer retained as one in-memory collection:
+
+* Baseline pages are reconciled individually. A later page failure leaves
+  bootstrap incomplete; successful remote writes are reconciled on retry.
+* Delta pages are normalized and staged in SQLite before any Finding writes.
+  Ordered batches preserve fractional event timestamps and keep same-time RBAC
+  groups together, including pairs split across API pages. Staged watermarks and
+  the cursor commit atomically after all devices succeed. Valid deliberately
+  skipped events contribute to cursor progress; malformed events do not.
+* Migration **3** adds staging tables without resetting mappings or the cursor.
+  Staging contains vulnerability evidence, so protect the state directory and
+  allow disk space for a complete delta export. Successful/failed phases clear
+  staging; interrupted-process staging is cleared on the next startup.
+* JSON responses are capped at **128 MiB** before parsing; reduce the API page
+  size if this limit is reached. Delta batches target **256 rows**, expanding to
+  finish a timestamp group, with hard limits of **4096 rows / 64 MiB**. Oversized
+  batches fail safely without committing cursor progress, rather than exhausting
+  memory. These limits bound export buffers, not the entire process or per-Test
+  Finding caches.
 
 ## What is unit-tested
 
@@ -277,8 +301,8 @@ release.
 * OAuth client-credentials token cached until `expires_in - 60s`; one forced
   refresh on a 401, repeated 401 fails the run as auth.
 * Defender `@odata.nextLink` and DefectDojo DRF `next` are origin-validated;
-  credentials are never forwarded cross-origin (reqwest also strips
-  auth headers across redirect hosts).
+  credentials are never forwarded cross-origin. Automatic HTTP redirects are
+  disabled, and transport errors omit request URLs.
 * Finding lookup scoped by `test + unique_id_from_tool`; 0 create, 1 update,
   >1 abort. POST-after-timeout reconciles via natural key before any retry.
 * **Device identity is always `deviceId`.** Hostname is display metadata and
@@ -300,8 +324,10 @@ release.
   already exists"). Product identity is the machine-id mapping, never the
   name (§7.1), and an unrelated same-named product is never adopted (§3.6 /
   oracle 33). When the bare hostname is already taken by a non-owned product,
-  the sync names its product `"{hostname} #{machine_hash12}"` so it never
-  collides. Clean instances keep the plain hostname.
+  the sync names its product `"{hostname} #{machine_hash12}"`, truncating the
+  hostname to keep the suffix within the 255-byte name limit. This fallback
+  applies to creation and rename, including collisions in other Product Types.
+  Clean instances keep the plain hostname.
 * Manual exceptions (`false_p`/`out_of_scope`/`risk_accepted`) are never
   reopened and their flags never cleared.
 * Secrets use `secrecy::SecretString`; Config `Debug` redacts them; nothing
